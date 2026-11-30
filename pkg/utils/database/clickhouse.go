@@ -542,3 +542,40 @@ func (ch ClickHouse) deleteUser(ctx context.Context, admin *DatabaseUser, user *
 
 	return nil
 }
+
+func (ch ClickHouse) GetServerVersion(ctx context.Context, user *DatabaseUser) (string, error) {
+	return ch.QueryAsUser(ctx, "SELECT version()", user)
+}
+
+func (ch ClickHouse) listNames(ctx context.Context, user *DatabaseUser, query string) ([]string, error) {
+	db, err := ch.getDbConn(ch.Database, user.Username, user.Password)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+
+	return names, rows.Err()
+}
+
+func (ch ClickHouse) ListDatabases(ctx context.Context, user *DatabaseUser) ([]string, error) {
+	return ch.listNames(ctx, user, "SELECT name FROM system.databases ORDER BY name")
+}
+
+func (ch ClickHouse) ListUsers(ctx context.Context, user *DatabaseUser) ([]string, error) {
+	return ch.listNames(ctx, user, "SELECT name FROM system.users ORDER BY name")
+}

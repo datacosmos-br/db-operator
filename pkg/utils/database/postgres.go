@@ -121,7 +121,15 @@ func (p Postgres) getDbConn(dbname, user, password string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sql.Open: %v", err)
 	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
+	db.SetConnMaxLifetime(1 * time.Second)
 
+	if err := db.Ping(); err != nil {
+		db.Close()
+		db = nil
+		return nil, err
+	}
 	return db, err
 }
 
@@ -992,4 +1000,80 @@ func (p Postgres) deleteUser(ctx context.Context, admin *DatabaseUser, user *Dat
 		return err
 	}
 	return p.exec(ctx, "postgres", dropUser, admin)
+}
+
+// GetServerVersion implements [Database].
+func (p Postgres) GetServerVersion(ctx context.Context, user *DatabaseUser) (string, error) {
+	localCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	db, err := p.getDbConn(p.Database, user.Username, user.Password)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var version string
+	err = db.QueryRowContext(localCtx, "SHOW server_version;").Scan(&version)
+	if err != nil {
+		return "", err
+	}
+	return version, nil
+}
+
+// ListDatabases implements [Database].
+func (p Postgres) ListDatabases(ctx context.Context, user *DatabaseUser) ([]string, error) {
+	db, err := p.getDbConn(p.Database, user.Username, user.Password)
+	if err != nil {
+		return nil, err
+	}
+
+	defer db.Close()
+	rows, err := db.Query(`
+		SELECT datname
+		FROM pg_database
+		ORDER BY datname;
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var databases []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		databases = append(databases, name)
+	}
+
+	return databases, rows.Err()
+}
+
+// ListUsers implements [Database].
+func (p Postgres) ListUsers(ctx context.Context, user *DatabaseUser) ([]string, error) {
+	db, err := p.getDbConn(p.Database, user.Username, user.Password)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.Query(`
+		SELECT rolname
+		FROM pg_roles
+		ORDER BY rolname;
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var users []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		users = append(users, name)
+	}
+
+	return users, rows.Err()
 }

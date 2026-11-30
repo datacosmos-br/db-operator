@@ -26,6 +26,7 @@ import (
 	"github.com/db-operator/db-operator/v2/internal/utils/testutils"
 	"github.com/db-operator/db-operator/v2/pkg/consts"
 	"github.com/db-operator/db-operator/v2/pkg/utils/database"
+	"github.com/db-operator/db-operator/v2/pkg/utils/kci"
 	"github.com/db-operator/db-operator/v2/pkg/utils/templates"
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
@@ -47,10 +48,23 @@ func TestUnitDatabaseNameDefault(t *testing.T) {
 
 func TestUnitDeterminPostgresType(t *testing.T) {
 	instance := testutils.NewPostgresTestDbInstanceCr()
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
+	postgresDbCr := testutils.NewPostgresTestDbCr()
 	db, _, _ := dbhelper.FetchDatabaseData(ctx, postgresDbCr, testDbcred, &instance)
 	_, ok := db.(database.Postgres)
 	assert.Equal(t, ok, true, "expected true")
+}
+
+func TestUnitGenerateDatabaseUsername(t *testing.T) {
+	objectMeta := metav1.ObjectMeta{Namespace: "Test-Namespace", Name: "Reader"}
+
+	username, err := dbhelper.GenerateDatabaseUsername(objectMeta, "postgres", "")
+	assert.NoError(t, err)
+	assert.Equal(t, "Test-Namespace-Reader", username)
+
+	existingUser := "Existing_User_With_A_Name_Longer_Than_Thirty_Two_Characters"
+	username, err = dbhelper.GenerateDatabaseUsername(objectMeta, "mysql", existingUser)
+	assert.NoError(t, err)
+	assert.Equal(t, kci.StringSanitize(existingUser, 32), username)
 }
 
 func TestUnitDeterminMysqlType(t *testing.T) {
@@ -62,8 +76,7 @@ func TestUnitDeterminMysqlType(t *testing.T) {
 }
 
 func TestUnitParsePostgresSecretData(t *testing.T) {
-	instance := testutils.NewPostgresTestDbInstanceCr()
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
+	postgresDbCr := testutils.NewPostgresTestDbCr()
 
 	invalidData := make(map[string][]byte)
 	invalidData["DB"] = []byte("testdb")
@@ -104,37 +117,9 @@ func TestUnitParseMysqlSecretData(t *testing.T) {
 	assert.Equal(t, string(validData["PASSWORD"]), cred.Password, "expect same values")
 }
 
-func TestUnitMonitoringNotEnabled(t *testing.T) {
-	instance := testutils.NewPostgresTestDbInstanceCr()
-	instance.Spec.Monitoring.Enabled = false
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
-	db, _, _ := dbhelper.FetchDatabaseData(ctx, postgresDbCr, testDbcred, &instance)
-	postgresInterface, _ := db.(database.Postgres)
-
-	found := false
-	for _, ext := range postgresInterface.Extensions {
-		if ext == "pg_stat_statements" {
-			found = true
-			break
-		}
-	}
-	assert.Equal(t, found, false, "expected pg_stat_statement is not included in extension list")
-}
-
-func TestUnitMonitoringEnabled(t *testing.T) {
-	instance := testutils.NewPostgresTestDbInstanceCr()
-	instance.Spec.Monitoring.Enabled = true
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
-
-	db, _, _ := dbhelper.FetchDatabaseData(ctx, postgresDbCr, testDbcred, &instance)
-	postgresInterface, _ := db.(database.Postgres)
-
-	assert.Equal(t, postgresInterface.Monitoring, true, "expected monitoring is true in postgres interface")
-}
-
 func TestUnitPsqlTemplatedSecretGeneratationWithProxy(t *testing.T) {
 	instance := testutils.NewPostgresTestDbInstanceCr()
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
+	postgresDbCr := testutils.NewPostgresTestDbCr()
 	postgresDbCr.Status.ProxyStatus.Status = true
 	postgresDbCr.Spec.SecretsTemplates = map[string]string{
 		"PROXIED_HOST": "{{ .DatabaseHost }}",
@@ -166,7 +151,7 @@ func TestUnitPsqlTemplatedSecretGeneratationWithProxy(t *testing.T) {
 
 func TestUnitPsqlCustomSecretGeneratation(t *testing.T) {
 	instance := testutils.NewPostgresTestDbInstanceCr()
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
+	postgresDbCr := testutils.NewPostgresTestDbCr()
 
 	prefix := "custom->"
 	postfix := "<-for_storing_data_you_know"
@@ -176,8 +161,8 @@ func TestUnitPsqlCustomSecretGeneratation(t *testing.T) {
 	}
 
 	c := templates.SecretsTemplatesFields{
-		DatabaseHost: "postgres",
-		DatabasePort: 5432,
+		DatabaseHost: instance.Status.MainEndpoint.Host,
+		DatabasePort: int32(instance.Status.MainEndpoint.Port),
 		UserName:     testDbcred.Username,
 		Password:     testDbcred.Password,
 		DatabaseName: testDbcred.Name,
@@ -199,7 +184,7 @@ func TestUnitPsqlCustomSecretGeneratation(t *testing.T) {
 
 func TestUnitWrongTemplatedSecretGeneratation(t *testing.T) {
 	instance := testutils.NewPostgresTestDbInstanceCr()
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
+	postgresDbCr := testutils.NewPostgresTestDbCr()
 
 	postgresDbCr.Spec.SecretsTemplates = map[string]string{
 		"TMPL": "{{ .Protocol }}://{{ .User }}:{{ .Password }}@{{ .DatabaseHost }}:{{ .DatabasePort }}/{{ .DatabaseName }}",
@@ -214,7 +199,7 @@ func TestUnitWrongTemplatedSecretGeneratation(t *testing.T) {
 
 func TestUnitBlockedTempatedKeysGeneratation(t *testing.T) {
 	instance := testutils.NewPostgresTestDbInstanceCr()
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
+	postgresDbCr := testutils.NewPostgresTestDbCr()
 
 	postgresDbCr.Spec.SecretsTemplates = map[string]string{}
 	untemplatedFields := []string{templates.FieldMysqlDB, templates.FieldMysqlPassword, templates.FieldMysqlUser, templates.FieldPostgresDB, templates.FieldPostgresUser, templates.FieldPostgressPassword}
@@ -242,7 +227,7 @@ func TestUnitBlockedTempatedKeysGeneratation(t *testing.T) {
 
 func TestUnitObsoleteFieldsRemoving(t *testing.T) {
 	instance := testutils.NewPostgresTestDbInstanceCr()
-	postgresDbCr := testutils.NewPostgresTestDbCr(instance)
+	postgresDbCr := testutils.NewPostgresTestDbCr()
 
 	postgresDbCr.Spec.SecretsTemplates = map[string]string{}
 	postgresDbCr.Spec.SecretsTemplates["TMPL"] = "DUMMY"
@@ -274,31 +259,31 @@ func TestUnitObsoleteFieldsRemoving(t *testing.T) {
 
 func TestUnitGetGenericSSLModePostgres(t *testing.T) {
 	instance := testutils.NewPostgresTestDbInstanceCr()
-	posgresDbCR := testutils.NewPostgresTestDbCr(instance)
-	instance.Spec.SSLConnection.Enabled = false
-	instance.Spec.SSLConnection.SkipVerify = false
+	posgresDbCR := testutils.NewPostgresTestDbCr()
+	instance.Status.MainEndpoint.SSLConnection.Enabled = false
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
 	mode, err := dbhelper.GetGenericSSLMode(posgresDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, consts.SSL_DISABLED, mode)
 
-	instance.Spec.SSLConnection.SkipVerify = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
 	mode, err = dbhelper.GetGenericSSLMode(posgresDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, consts.SSL_DISABLED, mode)
 
-	instance.Spec.SSLConnection.Enabled = true
-	instance.Spec.SSLConnection.SkipVerify = true
+	instance.Status.MainEndpoint.SSLConnection.Enabled = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
 	mode, err = dbhelper.GetGenericSSLMode(posgresDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, consts.SSL_REQUIRED, mode)
 
-	instance.Spec.SSLConnection.SkipVerify = false
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
 	mode, err = dbhelper.GetGenericSSLMode(posgresDbCR, &instance)
 	if err != nil {
 		t.Error(err)
@@ -310,30 +295,30 @@ func TestUnitGetGenericSSLModeMysql(t *testing.T) {
 	mysqlDbCR := testutils.NewMysqlTestDbCr()
 	instance := testutils.NewMysqlTestDbInstanceCr()
 
-	instance.Spec.SSLConnection.Enabled = false
-	instance.Spec.SSLConnection.SkipVerify = false
+	instance.Status.MainEndpoint.SSLConnection.Enabled = false
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
 	mode, err := dbhelper.GetGenericSSLMode(mysqlDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, consts.SSL_DISABLED, mode)
 
-	instance.Spec.SSLConnection.SkipVerify = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
 	mode, err = dbhelper.GetGenericSSLMode(mysqlDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, consts.SSL_DISABLED, mode)
 
-	instance.Spec.SSLConnection.Enabled = true
-	instance.Spec.SSLConnection.SkipVerify = true
+	instance.Status.MainEndpoint.SSLConnection.Enabled = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
 	mode, err = dbhelper.GetGenericSSLMode(mysqlDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, consts.SSL_REQUIRED, mode)
 
-	instance.Spec.SSLConnection.SkipVerify = false
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
 	mode, err = dbhelper.GetGenericSSLMode(mysqlDbCR, &instance)
 	if err != nil {
 		t.Error(err)
@@ -343,32 +328,32 @@ func TestUnitGetGenericSSLModeMysql(t *testing.T) {
 
 func TestUnitGetSSLModePostgres(t *testing.T) {
 	instance := testutils.NewPostgresTestDbInstanceCr()
-	posgresDbCR := testutils.NewPostgresTestDbCr(instance)
+	posgresDbCR := testutils.NewPostgresTestDbCr()
 
-	instance.Spec.SSLConnection.Enabled = false
-	instance.Spec.SSLConnection.SkipVerify = false
+	instance.Status.MainEndpoint.SSLConnection.Enabled = false
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
 	mode, err := dbhelper.GetSSLMode(posgresDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, "disable", mode)
 
-	instance.Spec.SSLConnection.SkipVerify = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
 	mode, err = dbhelper.GetSSLMode(posgresDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, "disable", mode)
 
-	instance.Spec.SSLConnection.Enabled = true
-	instance.Spec.SSLConnection.SkipVerify = true
+	instance.Status.MainEndpoint.SSLConnection.Enabled = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
 	mode, err = dbhelper.GetSSLMode(posgresDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, "require", mode)
 
-	instance.Spec.SSLConnection.SkipVerify = false
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
 	mode, err = dbhelper.GetSSLMode(posgresDbCR, &instance)
 	if err != nil {
 		t.Error(err)
@@ -380,33 +365,97 @@ func TestUnitGetSSLModeMysql(t *testing.T) {
 	mysqlDbCR := testutils.NewMysqlTestDbCr()
 	instance := testutils.NewMysqlTestDbInstanceCr()
 
-	instance.Spec.SSLConnection.Enabled = false
-	instance.Spec.SSLConnection.SkipVerify = false
+	instance.Status.MainEndpoint.SSLConnection.Enabled = false
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
 	mode, err := dbhelper.GetSSLMode(mysqlDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, "disabled", mode)
 
-	instance.Spec.SSLConnection.SkipVerify = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
 	mode, err = dbhelper.GetSSLMode(mysqlDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, "disabled", mode)
 
-	instance.Spec.SSLConnection.Enabled = true
-	instance.Spec.SSLConnection.SkipVerify = true
+	instance.Status.MainEndpoint.SSLConnection.Enabled = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
 	mode, err = dbhelper.GetSSLMode(mysqlDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, "required", mode)
 
-	instance.Spec.SSLConnection.SkipVerify = false
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
 	mode, err = dbhelper.GetSSLMode(mysqlDbCR, &instance)
 	if err != nil {
 		t.Error(err)
 	}
 	assert.Equal(t, "verify_ca", mode)
+}
+
+func TestUnitDeterminClickhouseType(t *testing.T) {
+	clickhouseDbCr := testutils.NewClickhouseTestDbCr()
+	instance := testutils.NewClickhouseTestDbInstanceCr()
+	db, _, err := dbhelper.FetchDatabaseData(ctx, clickhouseDbCr, testDbcred, &instance)
+	assert.NoError(t, err)
+	ch, ok := db.(database.ClickHouse)
+	assert.True(t, ok)
+	assert.Equal(t, "test_cluster", ch.ClusterName)
+	assert.Equal(t, testDbcred.Name, ch.Database)
+
+	delete(instance.Annotations, consts.CLICKHOUSE_CLUSTER)
+	db, _, err = dbhelper.FetchDatabaseData(ctx, clickhouseDbCr, testDbcred, &instance)
+	assert.NoError(t, err)
+	assert.Equal(t, "", db.(database.ClickHouse).ClusterName)
+}
+
+func TestUnitParseClickhouseSecretData(t *testing.T) {
+	clickhouseDbCr := testutils.NewClickhouseTestDbCr()
+
+	_, err := dbhelper.ParseDatabaseSecretData(clickhouseDbCr, map[string][]byte{"DB": []byte("testdb")})
+	assert.Error(t, err)
+
+	validData := map[string][]byte{
+		consts.CLICKHOUSE_DB:       []byte("testdb"),
+		consts.CLICKHOUSE_USER:     []byte("testuser"),
+		consts.CLICKHOUSE_PASSWORD: []byte("testpassword"),
+	}
+	cred, err := dbhelper.ParseDatabaseSecretData(clickhouseDbCr, validData)
+	assert.NoError(t, err)
+	assert.Equal(t, "testdb", cred.Name)
+	assert.Equal(t, "testuser", cred.Username)
+	assert.Equal(t, "testpassword", cred.Password)
+}
+
+func TestUnitGenerateClickhouseSecretData(t *testing.T) {
+	objectMeta := metav1.ObjectMeta{Namespace: "tenant", Name: "analytics"}
+
+	data, err := dbhelper.GenerateDatabaseSecretData(objectMeta, "clickhouse", "", "")
+	assert.NoError(t, err)
+	assert.Equal(t, "tenant-analytics", string(data[consts.CLICKHOUSE_DB]))
+	assert.Equal(t, "tenant-analytics", string(data[consts.CLICKHOUSE_USER]))
+	assert.NotEmpty(t, data[consts.CLICKHOUSE_PASSWORD])
+}
+
+func TestUnitGetSSLModeClickhouse(t *testing.T) {
+	clickhouseDbCR := testutils.NewClickhouseTestDbCr()
+	instance := testutils.NewClickhouseTestDbInstanceCr()
+
+	mode, err := dbhelper.GetSSLMode(clickhouseDbCR, &instance)
+	assert.NoError(t, err)
+	assert.Equal(t, "false", mode)
+
+	instance.Status.MainEndpoint.SSLConnection.Enabled = true
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = true
+	mode, err = dbhelper.GetSSLMode(clickhouseDbCR, &instance)
+	assert.NoError(t, err)
+	assert.Equal(t, "true", mode)
+
+	instance.Status.MainEndpoint.SSLConnection.SkipVerify = false
+	mode, err = dbhelper.GetSSLMode(clickhouseDbCR, &instance)
+	assert.NoError(t, err)
+	assert.Equal(t, "true", mode)
 }

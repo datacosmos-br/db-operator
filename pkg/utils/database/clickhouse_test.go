@@ -45,7 +45,7 @@ func testClickhouse() (ClickHouse, *DatabaseUser) {
 
 func getClickhouseAdmin() *DatabaseUser {
 	return &DatabaseUser{
-		Username: test.GetClickhouseAdminUsername(),
+		Username: test.GetClickhouseAdminUser(),
 		Password: test.GetClickhouseAdminPassword(),
 	}
 }
@@ -398,7 +398,7 @@ func testClickhouseCluster(database string) ClickHouse {
 		Host:        test.GetClickhouseHost(),
 		Port:        test.GetClickhousePort(),
 		Database:    database,
-		ClusterName: test.GetClickhouseClusterName(),
+		ClusterName: test.GetClickhouseCluster(),
 		Replicated:  true,
 	}
 }
@@ -426,7 +426,7 @@ func TestClickhouseClusterReplicatedDatabase(t *testing.T) {
 
 	dbOnAllNodes := fmt.Sprintf(
 		"SELECT count() FROM clusterAllReplicas('%s', system.databases) WHERE name = 'ch_cl_repl_db'",
-		test.GetClickhouseClusterName(),
+		test.GetClickhouseCluster(),
 	)
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
@@ -452,7 +452,7 @@ func TestClickhouseClusterUserPropagation(t *testing.T) {
 
 	userOnAllNodes := fmt.Sprintf(
 		"SELECT count() FROM clusterAllReplicas('%s', system.users) WHERE name = 'ch_cl_user'",
-		test.GetClickhouseClusterName(),
+		test.GetClickhouseCluster(),
 	)
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
@@ -486,7 +486,7 @@ func TestClickhouseClusterReplicatedDDL(t *testing.T) {
 	tableOnAllNodes := fmt.Sprintf(
 		"SELECT count() FROM clusterAllReplicas('%s', system.tables) "+
 			"WHERE database = 'ch_cl_ddl_db' AND name = 'events'",
-		test.GetClickhouseClusterName(),
+		test.GetClickhouseCluster(),
 	)
 	// Replicated-database DDL propagation is asynchronous; poll briefly.
 	replicated := false
@@ -498,4 +498,30 @@ func TestClickhouseClusterReplicatedDDL(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 	}
 	assert.True(t, replicated, "table DDL should auto-replicate to all cluster nodes")
+}
+
+func TestClickhouseGetServerVersion(t *testing.T) {
+	ch, _ := testClickhouse()
+	ch.Database = "default"
+	version, err := ch.GetServerVersion(context.TODO(), getClickhouseAdmin())
+	assert.NoError(t, err)
+	assert.NotEmpty(t, version)
+}
+
+func TestClickhouseListDatabasesAndUsers(t *testing.T) {
+	ch, user := testClickhouse()
+	admin := getClickhouseAdmin()
+	cleanupClickhouse(ch, admin, user)
+	defer cleanupClickhouse(ch, admin, user)
+
+	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
+	assert.NoError(t, ch.createOrUpdateUser(context.TODO(), admin, user))
+
+	databases, err := ch.ListDatabases(context.TODO(), admin)
+	assert.NoError(t, err)
+	assert.Contains(t, databases, ch.Database)
+
+	users, err := ch.ListUsers(context.TODO(), admin)
+	assert.NoError(t, err)
+	assert.Contains(t, users, user.Username)
 }
