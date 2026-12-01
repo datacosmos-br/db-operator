@@ -59,7 +59,7 @@ type DbUserReconciler struct {
 // +kubebuilder:rbac:groups=kinda.rocks,resources=dbusers/finalizers,verbs=update
 
 // Reconcile a DbUser object
-func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, reconcileErr error) {
 	log := log.FromContext(ctx)
 	reconcilePeriod := r.Interval
 	reconcileResult := reconcile.Result{RequeueAfter: reconcilePeriod}
@@ -80,8 +80,9 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// Update object status always when function exit abnormally or through a panic.
 	defer func() {
-		if err := r.Status().Update(ctx, dbusercr); err != nil {
+		if err := client.IgnoreNotFound(r.Status().Update(ctx, dbusercr)); err != nil {
 			log.Error(err, "Failed to update status")
+			reconcileErr = errors.Join(reconcileErr, err)
 		}
 	}()
 

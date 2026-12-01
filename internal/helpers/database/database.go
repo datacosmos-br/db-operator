@@ -351,4 +351,3 @@ func GetGenericSSLMode(dbcr *kindav1beta1.Database, instance *kindav1.DbInstance
 		}
 	}
 }
-

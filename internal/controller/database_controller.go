@@ -84,7 +84,7 @@ var (
 //+kubebuilder:rbac:groups="events.k8s.io",resources=events,verbs=create
 //+kubebuilder:rbac:groups="batch",resources=cronjob,verbs=create;update;get;watch
 
-func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, reconcileErr error) {
 	phase := dbPhaseReconcile
 	log := log.FromContext(ctx)
 	reconcilePeriod := r.Interval
@@ -106,8 +106,9 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	// Update object status always when function exit abnormally or through a panic.
 	defer func() {
-		if err := r.Status().Update(ctx, dbcr); err != nil {
+		if err := client.IgnoreNotFound(r.Status().Update(ctx, dbcr)); err != nil {
 			log.Error(err, "failed to update status")
+			reconcileErr = errors.Join(reconcileErr, err)
 		}
 	}()
 
@@ -912,9 +913,7 @@ func (r *DatabaseReconciler) manageError(ctx context.Context, dbcr *kindav1beta1
 	err := r.Status().Update(ctx, dbcr)
 	if err != nil {
 		log.Error(err, "unable to update status")
-		return reconcile.Result{
-			RequeueAfter: retryInterval,
-		}, nil
+		return reconcile.Result{}, err
 	}
 
 	// TODO: implementing reschedule calculation based on last updated time
