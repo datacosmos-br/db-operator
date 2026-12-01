@@ -36,10 +36,10 @@ type DbInstanceSpec struct {
 	// defaults to postgres for PostgreSQL and root for MySQL. PostgreSQL passwords are read
 	// from password, postgresql-password, or postgresql-postgres-password; MySQL passwords
 	// are read from password or mysql-root-password.
-	AdminUserSecret NamespacedName `json:"adminSecretRef"`
-	Backup        DbInstanceBackup        `json:"backup,omitempty"`
-	Monitoring    DbInstanceMonitoring    `json:"monitoring,omitempty"`
-	SSLConnection DbInstanceSSLConnection `json:"sslConnection,omitempty"`
+	AdminUserSecret NamespacedName          `json:"adminSecretRef"`
+	Backup          DbInstanceBackup        `json:"backup,omitempty"`
+	Monitoring      DbInstanceMonitoring    `json:"monitoring,omitempty"`
+	SSLConnection   DbInstanceSSLConnection `json:"sslConnection,omitempty"`
 	// Database roles that DbUser resources may request in extraPrivileges.
 	// ALL PRIVILEGES is not allowed.
 	AllowedPrivileges []string `json:"allowedPrivileges,omitempty"`

@@ -34,8 +34,8 @@ type DatabaseSpec struct {
 	Instance string `json:"instance"`
 	// Keeps the database and its primary user in the database backend
 	// when the Database resource is deleted.
-	DeletionProtected bool `json:"deletionProtected"`
-	Backup DatabaseBackup `json:"backup,omitempty"`
+	DeletionProtected bool           `json:"deletionProtected"`
+	Backup            DatabaseBackup `json:"backup,omitempty"`
 	// Legacy credential templates indexed by Secret data key.
 	// It cannot be used with credentials.templates.
 	//
