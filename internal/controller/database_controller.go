@@ -910,11 +910,7 @@ func (r *DatabaseReconciler) manageError(ctx context.Context, dbcr *kindav1beta1
 	retryInterval := 60 * time.Second
 
 	r.Recorder.Eventf(dbcr, nil, corev1.EventTypeWarning, "Reconcile error", "Can't reconcile", issue.Error())
-	err := r.Status().Update(ctx, dbcr)
-	if err != nil {
-		log.Error(err, "unable to update status")
-		return reconcile.Result{}, err
-	}
+	// the status is written once, by the deferred update in Reconcile
 
 	// TODO: implementing reschedule calculation based on last updated time
 	return reconcile.Result{

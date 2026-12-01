@@ -148,7 +148,7 @@ func (ch ClickHouse) CheckStatus(ctx context.Context, user *DatabaseUser) error 
 		return fmt.Errorf("db conn test failed - failed to execute query: %s", err)
 	}
 	if err := res.Close(); err != nil {
-		return fmt.Errorf("db conn test failed - failed to close the result: %w", err)
+		return fmt.Errorf("db conn test failed - failed to close the result: %s", err)
 	}
 
 	return nil
