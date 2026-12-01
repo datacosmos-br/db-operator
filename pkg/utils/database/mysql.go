@@ -135,26 +135,26 @@ func (m Mysql) execAsUser(ctx context.Context, query string, user *DatabaseUser)
 	return nil
 }
 
-func (m Mysql) isRowExist(ctx context.Context, query string, admin *DatabaseUser) bool {
-	log := log.FromContext(ctx)
+func (m Mysql) isRowExist(ctx context.Context, query string, admin *DatabaseUser) (bool, error) {
 	db, err := m.getDbConn(ctx, admin.Username, admin.Password)
 	if err != nil {
-		log.Error(err, "failed to get db connection")
-		return false
+		return false, err
 	}
 	defer db.Close()
 
 	var result string
-	err = db.QueryRow(query).Scan(&result)
+	err = db.QueryRowContext(ctx, query).Scan(&result)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
-		log.Error(err, "failed to get db connection")
-		return false
+		return false, err
 	}
 
-	return true
+	return true, nil
 }
 
-func (m Mysql) isUserExist(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) bool {
+func (m Mysql) isUserExist(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) (bool, error) {
 	check := fmt.Sprintf("SELECT User FROM mysql.user WHERE user='%s';", user.Username)
 	return m.isRowExist(ctx, check, admin)
 }
@@ -280,7 +280,13 @@ func (m Mysql) deleteDatabase(ctx context.Context, admin *DatabaseUser) error {
 }
 
 func (m Mysql) createOrUpdateUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
-	if !m.isUserExist(ctx, admin, user) {
+	log := log.FromContext(ctx)
+	exists, err := m.isUserExist(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking MySQL user existence")
+		return err
+	}
+	if !exists {
 		if err := m.createUser(ctx, admin, user); err != nil {
 			return err
 		}
@@ -300,7 +306,13 @@ func (m Mysql) createOrUpdateUser(ctx context.Context, admin *DatabaseUser, user
 func (m Mysql) createUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	create := fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s';", user.Username, user.Password)
 
-	if !m.isUserExist(ctx, admin, user) {
+	log := log.FromContext(ctx)
+	exists, err := m.isUserExist(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking MySQL user existence")
+		return err
+	}
+	if !exists {
 		err := m.executeQuery(ctx, create, admin)
 		if err != nil {
 			return err
@@ -320,7 +332,13 @@ func (m Mysql) createUser(ctx context.Context, admin *DatabaseUser, user *Databa
 func (m Mysql) updateUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	update := fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY '%s';", user.Username, user.Password)
 
-	if !m.isUserExist(ctx, admin, user) {
+	log := log.FromContext(ctx)
+	exists, err := m.isUserExist(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking MySQL user existence")
+		return err
+	}
+	if !exists {
 		err := fmt.Errorf("user doesn't exist yet: %s", user.Username)
 		return err
 	} else {
@@ -381,7 +399,13 @@ func (p Mysql) revokePermissions(ctx context.Context, admin *DatabaseUser, user 
 func (m Mysql) deleteUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	delete := fmt.Sprintf("DROP USER '%s'@'%%';", user.Username)
 
-	if m.isUserExist(ctx, admin, user) {
+	log := log.FromContext(ctx)
+	exists, err := m.isUserExist(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking MySQL user existence")
+		return err
+	}
+	if exists {
 		err := m.executeQuery(ctx, delete, admin)
 		if err != nil {
 			return err
