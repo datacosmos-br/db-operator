@@ -488,9 +488,8 @@ func (p Postgres) createDatabase(ctx context.Context, admin *DatabaseUser) error
 	if !exists {
 		err := p.executeExec(ctx, "postgres", create, admin)
 		if err != nil {
-			// 42P04 = duplicate_database. isDbExist can return a false negative when its
-			// existence-check query fails transiently (e.g. a flaky pgpool/connection timeout),
-			// so CREATE then races a DB that already exists. The DB existing IS the desired
+			// 42P04 = duplicate_database. another reconcile or process can create the
+			// database between the isDbExist check and this CREATE. The DB existing IS the desired
 			// state — treat duplicate_database as idempotent success instead of wedging the
 			// Database CR at status=false forever.
 			if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "42P04" {

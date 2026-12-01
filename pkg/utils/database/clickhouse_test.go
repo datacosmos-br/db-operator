@@ -341,22 +341,22 @@ func TestClickhouseRBAC(t *testing.T) {
 	defer cleanup()
 
 	quotaExists := func() bool {
-		return mustExist(t)(ch.isRowExist(context.TODO(), "default",
+		return requireNoErr(t)(ch.isRowExist(context.TODO(), "default",
 			"SELECT name FROM system.quotas WHERE name = 'dbo_quota_ch_rbac_user'",
 			admin.Username, admin.Password))
 	}
 	profileExists := func() bool {
-		return mustExist(t)(ch.isRowExist(context.TODO(), "default",
+		return requireNoErr(t)(ch.isRowExist(context.TODO(), "default",
 			"SELECT name FROM system.settings_profiles WHERE name = 'dbo_profile_ch_rbac_user'",
 			admin.Username, admin.Password))
 	}
 	hostRestricted := func() bool {
-		return mustExist(t)(ch.isRowExist(context.TODO(), "default",
+		return requireNoErr(t)(ch.isRowExist(context.TODO(), "default",
 			"SELECT name FROM system.users WHERE name = 'ch_rbac_user' AND has(host_names_regexp, 'test_host_.*')",
 			admin.Username, admin.Password))
 	}
 	extraGrantExists := func() bool {
-		return mustExist(t)(ch.isRowExist(context.TODO(), "default",
+		return requireNoErr(t)(ch.isRowExist(context.TODO(), "default",
 			"SELECT user_name FROM system.grants WHERE user_name = 'ch_rbac_user' "+
 				"AND access_type = 'SELECT' AND database = 'system' AND table = 'clusters' AND column = 'cluster'",
 			admin.Username, admin.Password))
@@ -526,7 +526,7 @@ func TestClickhouseListDatabasesAndUsers(t *testing.T) {
 	assert.Contains(t, users, user.Username)
 }
 
-func mustExist(t *testing.T) func(bool, error) bool {
+func requireNoErr(t *testing.T) func(bool, error) bool {
 	return func(exists bool, err error) bool {
 		t.Helper()
 		assert.NoError(t, err)
