@@ -1,5 +1,6 @@
 /*
  * Copyright 2021 kloeckner.i GmbH
+ * Copyright 2026 DB-Operator Authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,14 +19,20 @@ package config
 
 import (
 	"os"
+	"time"
 
-	"github.com/db-operator/db-operator/v2/pkg/utils/kci"
 	"gopkg.in/yaml.v3"
 )
 
+// Config defines configurations needed by db-operator
+type Config struct {
+	DatabaseAwareness bool `yaml:"databaseAwareness,omitempty" default:"true"`
+	// ServerVersionTTL defines the time duration for which the server version will be cached
+	ServerVersionTTL time.Duration `yaml:"serverVersionTTL,omitempty" default:"1h"`
+}
+
 // LoadConfig reads config file for db-operator from defined path and parse
-func LoadConfig() (*Config, error) {
-	path := kci.StringNotEmpty(os.Getenv("CONFIG_PATH"), "/srv/config/config.yaml")
+func LoadConfig(path string) (*Config, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return nil, err
 	}
@@ -36,9 +43,12 @@ func LoadConfig() (*Config, error) {
 
 	conf := &Config{}
 
-	err = yaml.Unmarshal(data, &conf)
-	if err != nil {
+	if err = yaml.Unmarshal(data, &conf); err != nil {
 		return nil, err
+	}
+	// Set default values for ServerVersionTTL if not set
+	if conf.ServerVersionTTL == 0 {
+		conf.ServerVersionTTL = time.Hour
 	}
 	return conf, nil
 }

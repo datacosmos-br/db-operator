@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.20.1
+    controller-gen.kubebuilder.io/version: v0.23.0
   name: databases.kinda.rocks
 spec:
   group: kinda.rocks
@@ -16,312 +16,6 @@ spec:
     singular: database
   scope: Namespaced
   versions:
-  - additionalPrinterColumns:
-    - description: current db phase
-      jsonPath: .status.phase
-      name: Phase
-      type: string
-    - description: current db status
-      jsonPath: .status.status
-      name: Status
-      type: boolean
-    - description: If database is protected to not get deleted.
-      jsonPath: .spec.deletionProtected
-      name: Protected
-      type: boolean
-    - description: instance reference
-      jsonPath: .spec.instance
-      name: DBInstance
-      type: string
-    - description: time since creation of resource
-      jsonPath: .metadata.creationTimestamp
-      name: Age
-      type: date
-    name: v1alpha1
-    schema:
-      openAPIV3Schema:
-        description: Database is the Schema for the databases API
-        properties:
-          apiVersion:
-            description: |-
-              APIVersion defines the versioned schema of this representation of an object.
-              Servers should convert recognized schemas to the latest internal value, and
-              may reject unrecognized values.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-            type: string
-          kind:
-            description: |-
-              Kind is a string value representing the REST resource this object represents.
-              Servers may infer this from the endpoint the client submits requests to.
-              Cannot be updated.
-              In CamelCase.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-            type: string
-          metadata:
-            type: object
-          spec:
-            description: DatabaseSpec defines the desired state of Database
-            properties:
-              backup:
-                description: DatabaseBackup defines the desired state of backup and
-                  schedule
-                properties:
-                  cron:
-                    type: string
-                  enable:
-                    type: boolean
-                required:
-                - cron
-                - enable
-                type: object
-              cleanup:
-                type: boolean
-              connectionStringTemplate:
-                description: |-
-                  ConnectionStringTemplate field can be used to pass a custom template for generating a db connection string.
-                  These keywords can be used: Protocol, DatabaseHost, DatabasePort, UserName, Password, DatabaseName.
-                  Default template looks like this:
-                  "{{ .Protocol }}://{{ .UserName }}:{{ .Password }}@{{ .DatabaseHost }}:{{ .DatabasePort }}/{{ .DatabaseName }}"
-                type: string
-              deletionProtected:
-                type: boolean
-              extensions:
-                items:
-                  type: string
-                type: array
-              instance:
-                type: string
-              postgres:
-                description: Postgres struct should be used to provide resource that
-                  only applicable to postgres
-                properties:
-                  dropPublicSchema:
-                    description: If set to true, the public schema will be dropped
-                      after the database creation
-                    type: boolean
-                  schemas:
-                    description: Specify schemas to be created. The user created by
-                      db-operator will have all access on them.
-                    items:
-                      type: string
-                    type: array
-                type: object
-              secretName:
-                type: string
-              secretsTemplates:
-                additionalProperties:
-                  type: string
-                type: object
-            required:
-            - backup
-            - deletionProtected
-            - instance
-            - secretName
-            type: object
-          status:
-            description: DatabaseStatus defines the observed state of Database
-            properties:
-              database:
-                type: string
-              instanceRef:
-                description: DbInstance is the Schema for the dbinstances API
-                properties:
-                  apiVersion:
-                    description: |-
-                      APIVersion defines the versioned schema of this representation of an object.
-                      Servers should convert recognized schemas to the latest internal value, and
-                      may reject unrecognized values.
-                      More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-                    type: string
-                  kind:
-                    description: |-
-                      Kind is a string value representing the REST resource this object represents.
-                      Servers may infer this from the endpoint the client submits requests to.
-                      Cannot be updated.
-                      In CamelCase.
-                      More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-                    type: string
-                  metadata:
-                    type: object
-                  spec:
-                    description: DbInstanceSpec defines the desired state of DbInstance
-                    properties:
-                      adminSecretRef:
-                        description: |-
-                          NamespacedName is a fork of the kubernetes api type of the same name.
-                          Sadly this is required because CRD structs must have all fields json tagged and the kubernetes type is not tagged.
-                        properties:
-                          Name:
-                            type: string
-                          Namespace:
-                            type: string
-                        required:
-                        - Name
-                        - Namespace
-                        type: object
-                      backup:
-                        description: DbInstanceBackup defines name of google bucket
-                          to use for storing database dumps for backup when backup
-                          is enabled
-                        properties:
-                          bucket:
-                            type: string
-                        required:
-                        - bucket
-                        type: object
-                      engine:
-                        description: 'Important: Run "make generate" to regenerate
-                          code after modifying this file'
-                        type: string
-                      generic:
-                        description: |-
-                          GenericInstance is used when instance type is generic
-                          and describes necessary information to use instance
-                          generic instance can be any backend, it must be reachable by described address and port
-                        properties:
-                          backupHost:
-                            description: |-
-                              BackupHost address will be used for dumping database for backup
-                              Usually secondary address for primary-secondary setup or cluster lb address
-                              If it's not defined, above Host will be used as backup host address.
-                            type: string
-                          host:
-                            type: string
-                          port:
-                            type: integer
-                          publicIp:
-                            type: string
-                        required:
-                        - host
-                        - port
-                        type: object
-                      google:
-                        description: |-
-                          GoogleInstance is used when instance type is Google Cloud SQL
-                          and describes necessary information to use google API to create sql instances
-                        properties:
-                          apiEndpoint:
-                            type: string
-                          clientSecretRef:
-                            description: |-
-                              NamespacedName is a fork of the kubernetes api type of the same name.
-                              Sadly this is required because CRD structs must have all fields json tagged and the kubernetes type is not tagged.
-                            properties:
-                              Name:
-                                type: string
-                              Namespace:
-                                type: string
-                            required:
-                            - Name
-                            - Namespace
-                            type: object
-                          configmapRef:
-                            description: |-
-                              NamespacedName is a fork of the kubernetes api type of the same name.
-                              Sadly this is required because CRD structs must have all fields json tagged and the kubernetes type is not tagged.
-                            properties:
-                              Name:
-                                type: string
-                              Namespace:
-                                type: string
-                            required:
-                            - Name
-                            - Namespace
-                            type: object
-                          instance:
-                            type: string
-                        required:
-                        - configmapRef
-                        - instance
-                        type: object
-                      monitoring:
-                        description: DbInstanceMonitoring defines if exporter
-                        properties:
-                          enabled:
-                            type: boolean
-                        required:
-                        - enabled
-                        type: object
-                      sslConnection:
-                        description: DbInstanceSSLConnection defines weather connection
-                          from db-operator to instance has to be ssl or not
-                        properties:
-                          enabled:
-                            type: boolean
-                          skip-verify:
-                            description: SkipVerity use SSL connection, but don't
-                              check against a CA
-                            type: boolean
-                        required:
-                        - enabled
-                        - skip-verify
-                        type: object
-                    required:
-                    - adminSecretRef
-                    - engine
-                    type: object
-                  status:
-                    description: DbInstanceStatus defines the observed state of DbInstance
-                    properties:
-                      checksums:
-                        additionalProperties:
-                          type: string
-                        type: object
-                      info:
-                        additionalProperties:
-                          type: string
-                        type: object
-                      phase:
-                        description: 'Important: Run "make generate" to regenerate
-                          code after modifying this file'
-                        type: string
-                      status:
-                        type: boolean
-                    required:
-                    - phase
-                    - status
-                    type: object
-                type: object
-              monitorUserSecret:
-                type: string
-              phase:
-                description: |-
-                  Important: Run "make generate" to regenerate code after modifying this file
-                  Add custom validation using kubebuilder tags: https://book-v1.book.kubebuilder.io/beyond_basics/generating_crd.html
-                type: string
-              proxyStatus:
-                description: |-
-                  DatabaseProxyStatus defines whether proxy for database is enabled or not
-                  if so, provide information
-                properties:
-                  serviceName:
-                    type: string
-                  sqlPort:
-                    format: int32
-                    type: integer
-                  status:
-                    type: boolean
-                required:
-                - serviceName
-                - sqlPort
-                - status
-                type: object
-              status:
-                type: boolean
-              user:
-                type: string
-            required:
-            - database
-            - instanceRef
-            - phase
-            - status
-            - user
-            type: object
-        type: object
-    served: true
-    storage: false
-    subresources:
-      status: {}
   - additionalPrinterColumns:
     - description: current db status
       jsonPath: .status.status
@@ -366,21 +60,30 @@ spec:
           metadata:
             type: object
           spec:
-            description: DatabaseSpec defines the desired state of Database
+            description: Desired configuration of the database and its primary user.
             properties:
               backup:
-                description: DatabaseBackup defines the desired state of backup and
-                  schedule
+                description: Scheduled database dumps.
                 properties:
                   cron:
+                    description: CronJob schedule expression.
                     type: string
                   enable:
+                    description: Creates a CronJob that dumps the database on the
+                      configured schedule.
                     type: boolean
+                  envFromSecret:
+                    description: Name of a Secret whose data is exposed to the backup
+                      container as environment variables.
+                    type: string
                 required:
                 - cron
                 - enable
                 type: object
               cleanup:
+                description: |-
+                  Adds this Database as an owner of the Kubernetes resources it creates.
+                  Kubernetes garbage collection then removes those resources with the Database.
                 type: boolean
               clickhouse:
                 description: Clickhouse struct should be used to provide resource
@@ -431,47 +134,45 @@ spec:
                     type: string
                 type: object
               credentials:
-                description: Credentials should be used to setup everything relates
-                  to k8s secrets and configmaps
+                description: Generated credential data and Secret metadata.
                 properties:
                   metadata:
-                    description: |-
-                      Metadata defines additional metadata that should be applied to
-                      k8s resources created from credentials configuration.
-
-                      For Database and DbUser, this metadata is applied to the Secret
-                      that stores generated credentials.
+                    description: Labels and annotations on the generated credential
+                      Secret.
                     properties:
                       extraAnnotations:
                         additionalProperties:
                           type: string
                         description: |-
-                          ExtraAnnotations will be merged into the annotations of the Secret
-                          created for the credentials. Existing annotations are preserved, and
-                          keys from this map will overwrite annotations with the same key on
-                          the Secret.
+                          Annotations to merge into the generated credential Secret.
+                          Values in this map replace existing values for the same keys.
                         type: object
                       extraLabels:
                         additionalProperties:
                           type: string
                         description: |-
-                          ExtraLabels will be merged into the labels of the Secret created
-                          for the credentials. Existing labels are preserved, and keys from
-                          this map will overwrite labels with the same key on the Secret.
+                          Labels to merge into the generated credential Secret.
+                          Values in this map replace existing values for the same keys.
                         type: object
                     type: object
                   templates:
-                    description: Templates to add custom entries to ConfigMaps and
-                      Secrets
+                    description: Additional data entries for generated Secrets and
+                      ConfigMaps.
                     items:
-                      description: Templates to add custom entries to ConfigMaps and
-                        Secrets
+                      description: One generated credential entry.
                       properties:
                         name:
+                          description: Data key written to the generated Secret or
+                            ConfigMap.
                           type: string
                         secret:
+                          description: |-
+                            Writes the entry to a Secret when true and to a ConfigMap when false.
+                            DbUser templates must set this field to true.
                           type: boolean
                         template:
+                          description: Go template evaluated with database connection
+                            values and template helper functions.
                           type: string
                       required:
                       - name
@@ -487,17 +188,24 @@ spec:
                   adopt a pre-existing database or to keep an externally-defined name.
                 type: string
               deletionProtected:
+                description: |-
+                  Keeps the database and its primary user in the database backend
+                  when the Database resource is deleted.
                 type: boolean
               existingUser:
                 description: |-
-                  If specified, DB Operator will try to use an existing user to assign permissions
-                  User will not be removed, when a database is removed, but the permissions added by the
-                  operator will be cleaned up
+                  Name of an existing database user to use as the primary user.
+                  The operator grants and revokes permissions for this user but does not create or delete it.
                 type: string
               extraGrants:
+                description: |-
+                  Grants other existing database users access to this database.
+                  The referenced DbInstance must set allowExtraGrants to true.
                 items:
                   properties:
                     accessType:
+                      description: Access level to grant. Supported values are readOnly
+                        and readWrite.
                       type: string
                     user:
                       type: string
@@ -507,10 +215,12 @@ spec:
                   type: object
                 type: array
               instance:
+                description: |-
+                  Name of the cluster-scoped DbInstance that hosts the database.
+                  This field is immutable.
                 type: string
               postgres:
-                description: Postgres struct should be used to provide resource that
-                  only applicable to postgres
+                description: Settings that apply only to PostgreSQL databases.
                 properties:
                   crossDatabaseGrants:
                     description: |-
@@ -551,8 +261,7 @@ spec:
                       type: object
                     type: array
                   dropPublicSchema:
-                    description: If set to true, the public schema will be dropped
-                      after the database creation
+                    description: Removes the public schema after the database is created.
                     type: boolean
                   extensions:
                     items:
@@ -580,20 +289,29 @@ spec:
                       type: string
                     type: array
                   schemas:
-                    description: Specify schemas to be created. The user created by
-                      db-operator will have all access on them.
+                    description: Schemas to create. The primary user receives full
+                      access to each schema.
                     items:
                       type: string
                     type: array
                   template:
-                    description: Let user create database from template
+                    description: |-
+                      PostgreSQL template database used to create this database.
+                      This field is immutable.
                     type: string
                 type: object
               secretName:
+                description: Name of the Secret that stores the generated database
+                  credentials.
                 type: string
               secretsTemplates:
                 additionalProperties:
                   type: string
+                description: |-
+                  Legacy credential templates indexed by Secret data key.
+                  It cannot be used with credentials.templates.
+
+                  Deprecated: Use credentials.templates instead.
                 type: object
             required:
             - deletionProtected
@@ -601,16 +319,20 @@ spec:
             - secretName
             type: object
           status:
-            description: DatabaseStatus defines the observed state of Database
+            description: Observed state of the database.
             properties:
               database:
                 type: string
               engine:
                 type: string
               extraGrants:
+                description: Records the grants applied during the last successful
+                  reconciliation.
                 items:
                   properties:
                     accessType:
+                      description: Access level to grant. Supported values are readOnly
+                        and readWrite.
                       type: string
                     user:
                       type: string
@@ -622,11 +344,10 @@ spec:
               monitorUserSecret:
                 type: string
               operatorVersion:
+                description: The db-operator version that last completed reconciliation.
                 type: string
               proxyStatus:
-                description: |-
-                  DatabaseProxyStatus defines whether proxy for database is enabled or not
-                  if so, provide information
+                description: Connection proxy state and service details.
                 properties:
                   serviceName:
                     type: string
@@ -634,6 +355,7 @@ spec:
                     format: int32
                     type: integer
                   status:
+                    description: True when the proxy is ready.
                     type: boolean
                 required:
                 - serviceName
@@ -641,9 +363,7 @@ spec:
                 - status
                 type: object
               status:
-                description: |-
-                  Important: Run "make generate" to regenerate code after modifying this file
-                  Add custom validation using kubebuilder tags: https://book-v1.book.kubebuilder.io/beyond_basics/generating_crd.html
+                description: True after the database reconciles successfully.
                 type: boolean
               user:
                 type: string

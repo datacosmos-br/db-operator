@@ -45,7 +45,7 @@ func testClickhouse() (ClickHouse, *DatabaseUser) {
 
 func getClickhouseAdmin() *DatabaseUser {
 	return &DatabaseUser{
-		Username: test.GetClickhouseAdminUsername(),
+		Username: test.GetClickhouseAdminUser(),
 		Password: test.GetClickhouseAdminPassword(),
 	}
 }
@@ -113,14 +113,14 @@ func TestClickhouseCreateDatabase(t *testing.T) {
 	cleanupClickhouse(ch, admin, user)
 	defer cleanupClickhouse(ch, admin, user)
 
-	assert.False(t, ch.isDbExist(context.TODO(), admin))
+	assertExists(t, false)(ch.isDbExist(context.TODO(), admin))
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
-	assert.True(t, ch.isDbExist(context.TODO(), admin))
+	assertExists(t, true)(ch.isDbExist(context.TODO(), admin))
 
 	// createDatabase is idempotent (CREATE DATABASE IF NOT EXISTS).
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
-	assert.True(t, ch.isDbExist(context.TODO(), admin))
+	assertExists(t, true)(ch.isDbExist(context.TODO(), admin))
 }
 
 func TestClickhouseCreateOrUpdateUser(t *testing.T) {
@@ -131,14 +131,14 @@ func TestClickhouseCreateOrUpdateUser(t *testing.T) {
 	defer cleanupClickhouse(ch, admin, user)
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
-	assert.False(t, ch.isUserExist(context.TODO(), admin, user))
+	assertExists(t, false)(ch.isUserExist(context.TODO(), admin, user))
 
 	assert.NoError(t, ch.createOrUpdateUser(context.TODO(), admin, user))
-	assert.True(t, ch.isUserExist(context.TODO(), admin, user))
+	assertExists(t, true)(ch.isUserExist(context.TODO(), admin, user))
 
 	// Second call updates the existing user instead of failing.
 	assert.NoError(t, ch.createOrUpdateUser(context.TODO(), admin, user))
-	assert.True(t, ch.isUserExist(context.TODO(), admin, user))
+	assertExists(t, true)(ch.isUserExist(context.TODO(), admin, user))
 }
 
 func TestClickhouseCheckStatus(t *testing.T) {
@@ -197,7 +197,7 @@ func TestClickhouseUserLifecycle(t *testing.T) {
 	// Create user, then a repeated create is a no-op (CREATE USER IF NOT EXISTS).
 	assert.NoError(t, ch.createUser(context.TODO(), admin, user))
 	assert.NoError(t, ch.createUser(context.TODO(), admin, user))
-	assert.True(t, ch.isUserExist(context.TODO(), admin, user))
+	assertExists(t, true)(ch.isUserExist(context.TODO(), admin, user))
 
 	// Rotating the password keeps the user usable.
 	user.Password = "rotatedpwd"
@@ -221,7 +221,7 @@ func TestClickhouseUserLifecycle(t *testing.T) {
 	assert.NoError(t, ch.revokePermissions(context.TODO(), admin, ghost))
 
 	assert.NoError(t, ch.deleteUser(context.TODO(), admin, user))
-	assert.False(t, ch.isUserExist(context.TODO(), admin, user))
+	assertExists(t, false)(ch.isUserExist(context.TODO(), admin, user))
 }
 
 func TestClickhouseDeleteUser(t *testing.T) {
@@ -233,10 +233,10 @@ func TestClickhouseDeleteUser(t *testing.T) {
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
 	assert.NoError(t, ch.createOrUpdateUser(context.TODO(), admin, user))
-	assert.True(t, ch.isUserExist(context.TODO(), admin, user))
+	assertExists(t, true)(ch.isUserExist(context.TODO(), admin, user))
 
 	assert.NoError(t, ch.deleteUser(context.TODO(), admin, user))
-	assert.False(t, ch.isUserExist(context.TODO(), admin, user))
+	assertExists(t, false)(ch.isUserExist(context.TODO(), admin, user))
 
 	// deleteUser is idempotent (DROP USER IF EXISTS).
 	assert.NoError(t, ch.deleteUser(context.TODO(), admin, user))
@@ -250,10 +250,10 @@ func TestClickhouseDeleteDatabase(t *testing.T) {
 	defer cleanupClickhouse(ch, admin, user)
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
-	assert.True(t, ch.isDbExist(context.TODO(), admin))
+	assertExists(t, true)(ch.isDbExist(context.TODO(), admin))
 
 	assert.NoError(t, ch.deleteDatabase(context.TODO(), admin))
-	assert.False(t, ch.isDbExist(context.TODO(), admin))
+	assertExists(t, false)(ch.isDbExist(context.TODO(), admin))
 
 	// deleteDatabase is idempotent (DROP DATABASE IF EXISTS).
 	assert.NoError(t, ch.deleteDatabase(context.TODO(), admin))
@@ -341,25 +341,25 @@ func TestClickhouseRBAC(t *testing.T) {
 	defer cleanup()
 
 	quotaExists := func() bool {
-		return ch.isRowExist(context.TODO(), "default",
+		return requireNoErr(t)(ch.isRowExist(context.TODO(), "default",
 			"SELECT name FROM system.quotas WHERE name = 'dbo_quota_ch_rbac_user'",
-			admin.Username, admin.Password)
+			admin.Username, admin.Password))
 	}
 	profileExists := func() bool {
-		return ch.isRowExist(context.TODO(), "default",
+		return requireNoErr(t)(ch.isRowExist(context.TODO(), "default",
 			"SELECT name FROM system.settings_profiles WHERE name = 'dbo_profile_ch_rbac_user'",
-			admin.Username, admin.Password)
+			admin.Username, admin.Password))
 	}
 	hostRestricted := func() bool {
-		return ch.isRowExist(context.TODO(), "default",
+		return requireNoErr(t)(ch.isRowExist(context.TODO(), "default",
 			"SELECT name FROM system.users WHERE name = 'ch_rbac_user' AND has(host_names_regexp, 'test_host_.*')",
-			admin.Username, admin.Password)
+			admin.Username, admin.Password))
 	}
 	extraGrantExists := func() bool {
-		return ch.isRowExist(context.TODO(), "default",
+		return requireNoErr(t)(ch.isRowExist(context.TODO(), "default",
 			"SELECT user_name FROM system.grants WHERE user_name = 'ch_rbac_user' "+
 				"AND access_type = 'SELECT' AND database = 'system' AND table = 'clusters' AND column = 'cluster'",
-			admin.Username, admin.Password)
+			admin.Username, admin.Password))
 	}
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
@@ -398,7 +398,7 @@ func testClickhouseCluster(database string) ClickHouse {
 		Host:        test.GetClickhouseHost(),
 		Port:        test.GetClickhousePort(),
 		Database:    database,
-		ClusterName: test.GetClickhouseClusterName(),
+		ClusterName: test.GetClickhouseCluster(),
 		Replicated:  true,
 	}
 }
@@ -426,7 +426,7 @@ func TestClickhouseClusterReplicatedDatabase(t *testing.T) {
 
 	dbOnAllNodes := fmt.Sprintf(
 		"SELECT count() FROM clusterAllReplicas('%s', system.databases) WHERE name = 'ch_cl_repl_db'",
-		test.GetClickhouseClusterName(),
+		test.GetClickhouseCluster(),
 	)
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
@@ -452,7 +452,7 @@ func TestClickhouseClusterUserPropagation(t *testing.T) {
 
 	userOnAllNodes := fmt.Sprintf(
 		"SELECT count() FROM clusterAllReplicas('%s', system.users) WHERE name = 'ch_cl_user'",
-		test.GetClickhouseClusterName(),
+		test.GetClickhouseCluster(),
 	)
 
 	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
@@ -486,7 +486,7 @@ func TestClickhouseClusterReplicatedDDL(t *testing.T) {
 	tableOnAllNodes := fmt.Sprintf(
 		"SELECT count() FROM clusterAllReplicas('%s', system.tables) "+
 			"WHERE database = 'ch_cl_ddl_db' AND name = 'events'",
-		test.GetClickhouseClusterName(),
+		test.GetClickhouseCluster(),
 	)
 	// Replicated-database DDL propagation is asynchronous; poll briefly.
 	replicated := false
@@ -498,4 +498,46 @@ func TestClickhouseClusterReplicatedDDL(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 	}
 	assert.True(t, replicated, "table DDL should auto-replicate to all cluster nodes")
+}
+
+func TestClickhouseGetServerVersion(t *testing.T) {
+	ch, _ := testClickhouse()
+	ch.Database = "default"
+	version, err := ch.GetServerVersion(context.TODO(), getClickhouseAdmin())
+	assert.NoError(t, err)
+	assert.NotEmpty(t, version)
+}
+
+func TestClickhouseListDatabasesAndUsers(t *testing.T) {
+	ch, user := testClickhouse()
+	admin := getClickhouseAdmin()
+	cleanupClickhouse(ch, admin, user)
+	defer cleanupClickhouse(ch, admin, user)
+
+	assert.NoError(t, ch.createDatabase(context.TODO(), admin))
+	assert.NoError(t, ch.createOrUpdateUser(context.TODO(), admin, user))
+
+	databases, err := ch.ListDatabases(context.TODO(), admin)
+	assert.NoError(t, err)
+	assert.Contains(t, databases, ch.Database)
+
+	users, err := ch.ListUsers(context.TODO(), admin)
+	assert.NoError(t, err)
+	assert.Contains(t, users, user.Username)
+}
+
+func requireNoErr(t *testing.T) func(bool, error) bool {
+	return func(exists bool, err error) bool {
+		t.Helper()
+		assert.NoError(t, err)
+		return exists
+	}
+}
+
+func assertExists(t *testing.T, want bool) func(bool, error) {
+	return func(exists bool, err error) {
+		t.Helper()
+		assert.NoError(t, err)
+		assert.Equal(t, want, exists)
+	}
 }

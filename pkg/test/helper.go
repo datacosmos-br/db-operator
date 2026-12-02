@@ -106,8 +106,8 @@ func GetClickhousePort() uint16 {
 	return 9000
 }
 
-// GetClickhouseAdminUsername set clickhouse admin username which used by unit test
-func GetClickhouseAdminUsername() string {
+// GetClickhouseAdminUser set clickhouse admin username which used by unit test
+func GetClickhouseAdminUser() string {
 	if value, ok := os.LookupEnv("CLICKHOUSE_USER"); ok {
 		return value
 	}
@@ -122,11 +122,8 @@ func GetClickhouseAdminPassword() string {
 	return "test1234"
 }
 
-// GetClickhouseClusterName returns the ClickHouse cluster name used by cluster
-// tests. It must match the cluster declared in the test ClickHouseInstallation.
-func GetClickhouseClusterName() string {
-	if value, ok := os.LookupEnv("CLICKHOUSE_CLUSTER"); ok {
-		return value
-	}
-	return "dbo-cluster"
+// GetClickhouseCluster returns the ClickHouse cluster name used for ON CLUSTER
+// queries by the tests; empty means a single node without a cluster.
+func GetClickhouseCluster() string {
+	return os.Getenv("CLICKHOUSE_CLUSTER")
 }
