@@ -37,8 +37,8 @@ func postgresDeleteFixture(t *testing.T, react func(query string) error) (*Postg
 	p := &Postgres{
 		Database: "funmotors",
 		MainUser: &DatabaseUser{Username: "main"},
-		testUserExists: func(context.Context, *DatabaseUser, *DatabaseUser) bool {
-			return true
+		testUserExists: func(context.Context, *DatabaseUser, *DatabaseUser) (bool, error) {
+			return true, nil
 		},
 		testExec: func(_ context.Context, _ string, query string, _ *DatabaseUser) error {
 			queries = append(queries, query)

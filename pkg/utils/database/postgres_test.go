@@ -216,11 +216,11 @@ func TestPostgresUserSchemaOwnership(t *testing.T) {
 	assert.NoError(t, p.createOrUpdateUser(context.TODO(), admin, dbu))
 
 	ownedByUser := "SELECT 1 FROM pg_namespace n JOIN pg_roles r ON n.nspowner = r.oid WHERE n.nspname = 'appschema' AND r.rolname = 'schemauser'"
-	assert.True(t, p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password),
+	assert.True(t, requireNoErr(t)(p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password)),
 		"schema appschema must be owned by schemauser")
 
 	searchPathSet := "SELECT 1 FROM pg_db_role_setting s JOIN pg_roles r ON s.setrole = r.oid JOIN pg_database d ON s.setdatabase = d.oid WHERE r.rolname = 'schemauser' AND d.datname = 'schemaownertest' AND array_to_string(s.setconfig, ',') LIKE '%search_path=appschema, public%'"
-	assert.True(t, p.isRowExist(context.TODO(), p.Database, searchPathSet, admin.Username, admin.Password),
+	assert.True(t, requireNoErr(t)(p.isRowExist(context.TODO(), p.Database, searchPathSet, admin.Username, admin.Password)),
 		"schemauser search_path must default to [appschema, public]")
 
 	// The user owns its schema, so it can create objects there with the
@@ -229,7 +229,7 @@ func TestPostgresUserSchemaOwnership(t *testing.T) {
 
 	// Idempotent: a second reconcile must not error.
 	assert.NoError(t, p.setUserPermission(context.TODO(), admin, dbu))
-	assert.True(t, p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password),
+	assert.True(t, requireNoErr(t)(p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password)),
 		"schema ownership must remain stable across reconciles")
 }
 
@@ -257,7 +257,7 @@ func TestPostgresUserSchemaOwnershipConvergesDrift(t *testing.T) {
 	assert.NoError(t, p.createOrUpdateUser(context.TODO(), admin, dbu))
 
 	ownedByUser := "SELECT 1 FROM pg_namespace n JOIN pg_roles r ON n.nspowner = r.oid WHERE n.nspname = 'driftschema' AND r.rolname = 'driftuser'"
-	assert.True(t, p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password),
+	assert.True(t, requireNoErr(t)(p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password)),
 		"pre-existing schema owner must converge to driftuser")
 }
 
@@ -741,6 +741,14 @@ func TestPostgresDeleteUser(t *testing.T) {
 
 	err = p.deleteUser(context.TODO(), admin, dbu)
 	assert.NoErrorf(t, err, "Unexpected error %v", err)
+}
+
+func TestPostgresTestGetServerVersion(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, _ := testPostgres()
+	got, err := p.GetServerVersion(t.Context(), admin)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, got)
 }
 
 func TestPostgresDeleteDatabase(t *testing.T) {

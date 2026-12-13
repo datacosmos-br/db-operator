@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strconv"
 
+	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
 	kindav1beta1 "github.com/db-operator/db-operator/v2/api/v1beta1"
 	"github.com/db-operator/db-operator/v2/pkg/consts"
 	"github.com/db-operator/db-operator/v2/pkg/utils/database"
@@ -30,22 +31,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-func FetchDatabaseData(ctx context.Context, dbcr *kindav1beta1.Database, dbCred database.Credentials, instance *kindav1beta1.DbInstance) (database.Database, *database.DatabaseUser, error) {
+func FetchDatabaseData(ctx context.Context, dbcr *kindav1beta1.Database, dbCred database.Credentials, instance *kindav1.DbInstance) (database.Database, *database.DatabaseUser, error) {
 	log := log.FromContext(ctx)
-	host := instance.Status.Info["DB_CONN"]
-	port, err := strconv.ParseUint(instance.Status.Info["DB_PORT"], 10, 16)
-	if err != nil {
-		log.Error(err, "can't get port information from the instanceRef")
-		return nil, nil, err
-	}
 
-	backend, err := instance.GetBackendType()
-	if err != nil {
-		log.Error(err, "could not get backend type")
-		return nil, nil, err
+	if instance.Status.MainEndpoint == nil {
+		return nil, nil, errors.New("instance status server data is nil")
 	}
+	host := instance.Status.MainEndpoint.Host
+	port := instance.Status.MainEndpoint.Port
 
-	monitoringEnabled := instance.IsMonitoringEnabled()
+	var err error
+	monitoringEnabled := false
 
 	dbuser := &database.DatabaseUser{
 		Username: dbCred.Username,
@@ -93,14 +89,14 @@ func FetchDatabaseData(ctx context.Context, dbcr *kindav1beta1.Database, dbCred 
 			})
 		}
 		db := database.Postgres{
-			Backend:                     backend,
+			Backend:                     "generic",
 			Host:                        host,
-			Port:                        uint16(port),
+			Port:                        port,
 			Database:                    dbCred.Name,
 			Monitoring:                  monitoringEnabled,
 			Extensions:                  extList,
-			SSLEnabled:                  instance.Spec.SSLConnection.Enabled,
-			SkipCAVerify:                instance.Spec.SSLConnection.SkipVerify,
+			SSLEnabled:                  instance.Status.MainEndpoint.SSLConnection.Enabled,
+			SkipCAVerify:                instance.Status.MainEndpoint.SSLConnection.SkipVerify,
 			DropPublicSchema:            dbcr.Spec.Postgres.DropPublicSchema,
 			Schemas:                     dbcr.Spec.Postgres.Schemas,
 			Template:                    dbcr.Spec.Postgres.Template,
@@ -115,22 +111,27 @@ func FetchDatabaseData(ctx context.Context, dbcr *kindav1beta1.Database, dbCred 
 
 	case "mysql":
 		db := database.Mysql{
-			Backend:      backend,
+			Backend:      "generic",
 			Host:         host,
-			Port:         uint16(port),
+			Port:         port,
 			Database:     dbCred.Name,
-			SSLEnabled:   instance.Spec.SSLConnection.Enabled,
-			SkipCAVerify: instance.Spec.SSLConnection.SkipVerify,
+			SSLEnabled:   instance.Status.MainEndpoint.SSLConnection.Enabled,
+			SkipCAVerify: instance.Status.MainEndpoint.SSLConnection.SkipVerify,
 		}
 
 		return db, dbuser, nil
-
 	case "clickhouse":
+		// The Database spec names the cluster explicitly; otherwise the
+		// DbInstance cluster annotation applies to every database it hosts.
+		cluster := dbcr.Spec.Clickhouse.ClusterName
+		if cluster == "" {
+			cluster = instance.Annotations[consts.CLICKHOUSE_CLUSTER]
+		}
 		db := database.ClickHouse{
 			Host:          host,
-			Port:          uint16(port),
+			Port:          port,
 			Database:      dbCred.Name,
-			ClusterName:   dbcr.Spec.Clickhouse.ClusterName,
+			ClusterName:   cluster,
 			Replicated:    dbcr.Spec.Clickhouse.Replicated,
 			ZooKeeperPath: dbcr.Spec.Clickhouse.ZooKeeperPath,
 		}
@@ -238,21 +239,19 @@ func DatabaseName(objectMeta metav1.ObjectMeta, engine, dbName string) string {
 // In case this function is called by dbuser controller, dbName should be taken from the
 // `Spec.DatabaseRef` field, so it will ba passed as the last argument
 func GenerateDatabaseSecretData(objectMeta metav1.ObjectMeta, engine, dbName, existingUser string) (map[string][]byte, error) {
-	// https://dev.mysql.com/doc/refman/5.7/en/replication-features-user-names.html
-	const mysqlUserLengthLimit = 32
 	dbName = DatabaseName(objectMeta, engine, dbName)
-	var dbUser string
+	dbUser, err := GenerateDatabaseUsername(objectMeta, engine, existingUser)
+	if err != nil {
+		return nil, err
+	}
 	var dbPassword string
 	if len(existingUser) > 0 {
-		dbUser = existingUser
 		dbPassword = ""
 	} else {
-		var err error
 		dbPassword, err = kci.GeneratePass()
 		if err != nil {
 			return nil, err
 		}
-		dbUser = objectMeta.Namespace + "-" + objectMeta.Name
 	}
 	switch engine {
 	case "postgres":
@@ -265,7 +264,7 @@ func GenerateDatabaseSecretData(objectMeta metav1.ObjectMeta, engine, dbName, ex
 	case "mysql":
 		data := map[string][]byte{
 			consts.MYSQL_DB:       []byte(dbName),
-			consts.MYSQL_USER:     []byte(kci.StringSanitize(dbUser, mysqlUserLengthLimit)),
+			consts.MYSQL_USER:     []byte(dbUser),
 			consts.MYSQL_PASSWORD: []byte(dbPassword),
 		}
 		return data, nil
@@ -281,7 +280,27 @@ func GenerateDatabaseSecretData(objectMeta metav1.ObjectMeta, engine, dbName, ex
 	}
 }
 
-func GetSSLMode(dbcr *kindav1beta1.Database, instance *kindav1beta1.DbInstance) (string, error) {
+// GenerateDatabaseUsername returns the external username stored in generated credentials.
+func GenerateDatabaseUsername(objectMeta metav1.ObjectMeta, engine, existingUser string) (string, error) {
+	username := existingUser
+	if len(username) == 0 {
+		username = objectMeta.Namespace + "-" + objectMeta.Name
+	}
+
+	switch engine {
+	case "postgres":
+		return username, nil
+	case "mysql":
+		// https://dev.mysql.com/doc/refman/5.7/en/replication-features-user-names.html
+		return kci.StringSanitize(username, 32), nil
+	case "clickhouse":
+		return username, nil
+	default:
+		return "", fmt.Errorf("unknown database engine: %s", engine)
+	}
+}
+
+func GetSSLMode(dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) (string, error) {
 	genericSSL, err := GetGenericSSLMode(dbcr, instance)
 	if err != nil {
 		return "", err
@@ -312,26 +331,23 @@ func GetSSLMode(dbcr *kindav1beta1.Database, instance *kindav1beta1.DbInstance) 
 	if dbcr.Status.Engine == "clickhouse" {
 		switch genericSSL {
 		case consts.SSL_DISABLED:
-			return "none", nil
-		case consts.SSL_REQUIRED:
-			return "require", nil
-		case consts.SSL_VERIFY_CA:
-			return "verify-ca", nil
+			return "false", nil
+		case consts.SSL_REQUIRED, consts.SSL_VERIFY_CA:
+			return "true", nil
 		}
 	}
 
 	return "", fmt.Errorf("unknown database engine: %s", dbcr.Status.Engine)
 }
 
-func GetGenericSSLMode(dbcr *kindav1beta1.Database, instance *kindav1beta1.DbInstance) (string, error) {
-	if !instance.Spec.SSLConnection.Enabled {
+func GetGenericSSLMode(dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) (string, error) {
+	if !instance.Status.MainEndpoint.SSLConnection.Enabled {
 		return consts.SSL_DISABLED, nil
 	} else {
-		if instance.Spec.SSLConnection.SkipVerify {
+		if instance.Status.MainEndpoint.SSLConnection.SkipVerify {
 			return consts.SSL_REQUIRED, nil
 		} else {
 			return consts.SSL_VERIFY_CA, nil
 		}
 	}
 }
-

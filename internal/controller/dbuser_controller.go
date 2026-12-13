@@ -20,11 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"time"
 
+	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
 	kindav1beta1 "github.com/db-operator/db-operator/v2/api/v1beta1"
+	"github.com/db-operator/db-operator/v2/internal/controller/helpers"
 	commonhelper "github.com/db-operator/db-operator/v2/internal/helpers/common"
 	dbhelper "github.com/db-operator/db-operator/v2/internal/helpers/database"
 	kubehelper "github.com/db-operator/db-operator/v2/internal/helpers/kube"
@@ -58,9 +59,9 @@ type DbUserReconciler struct {
 // +kubebuilder:rbac:groups=kinda.rocks,resources=dbusers/finalizers,verbs=update
 
 // Reconcile a DbUser object
-func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, reconcileErr error) {
 	log := log.FromContext(ctx)
-	reconcilePeriod := r.Interval * time.Second
+	reconcilePeriod := r.Interval
 	reconcileResult := reconcile.Result{RequeueAfter: reconcilePeriod}
 
 	dbusercr := &kindav1beta1.DbUser{}
@@ -79,8 +80,9 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// Update object status always when function exit abnormally or through a panic.
 	defer func() {
-		if err := r.Status().Update(ctx, dbusercr); err != nil {
+		if err := client.IgnoreNotFound(r.Status().Update(ctx, dbusercr)); err != nil {
 			log.Error(err, "Failed to update status")
+			reconcileErr = errors.Join(reconcileErr, err)
 		}
 	}()
 
@@ -90,34 +92,31 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Get the DB by the reference provided in the manifest
 	dbcr := &kindav1beta1.Database{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: dbusercr.Spec.DatabaseRef}, dbcr); err != nil {
-		if k8serrors.IsNotFound(err) {
-			// If the DbUser is being deleted and the Database CR is already gone,
-			// there is no backend cross-reference to clean up. Remove the secret
-			// (if it still exists) and the DbUser finalizer so deletion can proceed.
-			if dbusercr.IsDeleted() && commonhelper.ContainsString(dbusercr.Finalizers, "dbuser."+dbusercr.Name) {
-				log.Info("referenced Database already deleted, cleaning up DbUser finalizers", "databaseRef", dbusercr.Spec.DatabaseRef)
-				if userSecret, secErr := r.getDbUserSecret(ctx, dbusercr); secErr == nil {
-					if delErr := r.kubeHelper.HandleDelete(ctx, userSecret); delErr != nil {
-						return r.manageError(ctx, dbusercr, delErr, false)
-					}
-				} else if !k8serrors.IsNotFound(secErr) {
-					return r.manageError(ctx, dbusercr, secErr, false)
+		// If the DbUser is being deleted and the Database CR is already gone,
+		// there is no backend cross-reference to clean up. Remove the secret
+		// (if it still exists) and the DbUser finalizer so deletion can proceed.
+		if k8serrors.IsNotFound(err) && dbusercr.IsDeleted() && commonhelper.ContainsString(dbusercr.Finalizers, "dbuser."+dbusercr.Name) {
+			log.Info("referenced Database already deleted, cleaning up DbUser finalizers", "databaseRef", dbusercr.Spec.DatabaseRef)
+			if userSecret, secErr := r.getDbUserSecret(ctx, dbusercr); secErr == nil {
+				if delErr := r.kubeHelper.HandleDelete(ctx, userSecret); delErr != nil {
+					return r.manageError(ctx, dbusercr, delErr)
 				}
-				kci.RemoveFinalizer(&dbusercr.ObjectMeta, "dbuser."+dbusercr.Name)
-				if updErr := r.Update(ctx, dbusercr); updErr != nil {
-					log.Error(updErr, "error resource updating")
-					return r.manageError(ctx, dbusercr, updErr, false)
-				}
-				return reconcileResult, nil
+			} else if !k8serrors.IsNotFound(secErr) {
+				return r.manageError(ctx, dbusercr, secErr)
 			}
-			return r.manageError(ctx, dbusercr, err, false)
+			kci.RemoveFinalizer(&dbusercr.ObjectMeta, "dbuser."+dbusercr.Name)
+			if updErr := r.Update(ctx, dbusercr); updErr != nil {
+				log.Error(updErr, "error resource updating")
+				return r.manageError(ctx, dbusercr, updErr)
+			}
+			return reconcileResult, nil
 		}
-		return r.manageError(ctx, dbusercr, err, false)
+		return r.manageError(ctx, dbusercr, err)
+	}
+	if dbusercr.IsDeleted() {
+		return r.handleDbUserDelete(ctx, dbusercr, dbcr)
 	}
 
-	// The secret is required for all kinds of the events, because it's used a storage for the
-	// dbuser data. So even when a dbuser is removed, we need to get the secret in order to
-	// let the db-operator know which exactly user must be removed.
 	userSecret, err := r.getDbUserSecret(ctx, dbusercr)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -130,12 +129,12 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			secretData, err := dbhelper.GenerateDatabaseSecretData(dbusercr.ObjectMeta, dbcr.Status.Engine, dbName, dbusercr.Spec.ExistingUser)
 			if err != nil {
 				log.Error(err, "Could not generate credentials for database")
-				return r.manageError(ctx, dbusercr, err, false)
+				return r.manageError(ctx, dbusercr, err)
 			}
 			userSecret = kci.SecretBuilder(dbusercr.Spec.SecretName, dbusercr.Namespace, secretData)
 		} else {
 			log.Error(err, "Could not get database secret")
-			return r.manageError(ctx, dbusercr, err, true)
+			return r.manageError(ctx, dbusercr, err)
 		}
 	}
 
@@ -179,12 +178,15 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	err = r.kubeHelper.HandleCreateOrUpdate(ctx, userSecret)
 	if err != nil {
 		// failed to create secret
-		return r.manageError(ctx, dbusercr, err, false)
+		return r.manageError(ctx, dbusercr, err)
 	}
 
 	creds, err := parseDbUserSecretData(dbcr.Status.Engine, userSecret.Data)
 	if err != nil {
-		return r.manageError(ctx, dbusercr, err, false)
+		return r.manageError(ctx, dbusercr, err)
+	}
+	if dbusercr.Status.Status && dbusercr.Status.UserName == "" {
+		dbusercr.Status.UserName = creds.Username
 	}
 
 	// If we don't check for changes, status should be false on each reconciliation
@@ -193,197 +195,245 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	if !dbusercr.Status.Status {
-		instance := &kindav1beta1.DbInstance{}
+		instance := &kindav1.DbInstance{}
 		if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-			return r.manageError(ctx, dbusercr, err, false)
+			return r.manageError(ctx, dbusercr, err)
 		}
 		// Check if chosen ExtraPrivileges are allowed on the instance
 		for _, priv := range dbusercr.Spec.ExtraPrivileges {
-			if !slices.Contains(instance.Spec.AllowedPrivileges, priv) {
+			isRoleAllowed, err := helpers.CheckAllowedPrivileges(priv, dbusercr.Namespace, instance.Spec.AllowedPrivileges)
+			if err != nil {
+				return r.manageError(ctx, dbusercr, err)
+			}
+			if !isRoleAllowed {
 				err := fmt.Errorf("role %s is not allowed on the instance %s", priv, instance.Name)
-				return r.manageError(ctx, dbusercr, err, false)
+				return r.manageError(ctx, dbusercr, err)
 			}
 		}
 		db, dbuser, err := dbhelper.FetchDatabaseData(ctx, dbcr, creds, instance)
 		if err != nil {
 			// failed to determine database type
-			return r.manageError(ctx, dbusercr, err, false)
+			return r.manageError(ctx, dbusercr, err)
 		}
 
-		val, ok := dbusercr.Annotations[consts.GRANT_TO_ADMIN_ON_DELETE]
-		if ok {
-			boolVal, err := strconv.ParseBool(val)
+		existingUser := configureDbUser(ctx, dbusercr, dbuser, creds)
+
+		// ClickHouse: adopt an existing credential by its sha256 hash: the user is
+		// created/altered with IDENTIFIED WITH sha256_hash, preserving the
+		// exact current password without ever handling plaintext.
+		if dbcr.Status.Engine == "clickhouse" && dbusercr.Spec.Clickhouse != nil && dbusercr.Spec.Clickhouse.PasswordHashFrom != nil {
+			hf := dbusercr.Spec.Clickhouse.PasswordHashFrom
+			hash, err := r.kubeHelper.GetValueFrom(ctx, "Secret", dbusercr.Namespace, hf.Name, hf.Key)
 			if err != nil {
-				log.Info(
-					"can't parse a value of an annotation into a bool, ignoring",
-					"annotation",
-					consts.GRANT_TO_ADMIN_ON_DELETE,
-					"value",
-					val,
-					"error",
-					err,
-				)
-			} else {
-				dbuser.GrantToAdminOnDelete = boolVal
+				return r.manageError(ctx, dbusercr, err)
 			}
+			dbuser.PasswordHash = hash
 		}
 
-		// Add extra privileges
-		dbuser.ExtraPrivileges = dbusercr.Spec.ExtraPrivileges
-
-		dbuser.GrantToAdmin = dbusercr.Spec.GrantToAdmin
-
-		adminSecretResource, err := r.getAdminSecret(ctx, dbcr)
+		adminCred, err := r.getAdminCredentials(ctx, instance)
 		if err != nil {
-			// failed to get admin secret
-			return r.manageError(ctx, dbusercr, err, false)
+			// failed to get admin credentials
+			return r.manageError(ctx, dbusercr, err)
 		}
 
-		adminCred, err := db.ParseAdminCredentials(ctx, adminSecretResource.Data)
-		if err != nil {
-			// failed to parse database admin secret
-			return r.manageError(ctx, dbusercr, err, false)
+		if !dbcr.Status.Status {
+			err := fmt.Errorf("database %s is not ready yet", dbcr.Name)
+			return r.manageError(ctx, dbusercr, err)
 		}
 
-		dbuser.AccessType = dbusercr.Spec.AccessType
-		dbuser.Password = creds.Password
-		dbuser.Username = creds.Username
-
-		// Postgres-only: a schema owned by this user + its search_path. The
-		// operator (as the instance admin) provisions it declaratively, so
-		// shared-DB consumers stop relying on bootstrap DDL in migration Jobs.
-		dbuser.Schema = dbusercr.Spec.Schema
-		dbuser.SearchPath = dbusercr.Spec.SearchPath
-
-		// ClickHouse-only RBAC settings (quota / settings profile / host
-		// restriction / extra grants)
-		if dbcr.Status.Engine == "clickhouse" && dbusercr.Spec.Clickhouse != nil {
-			dbuser.Settings = dbusercr.Spec.Clickhouse.Settings
-			dbuser.HostRegexp = dbusercr.Spec.Clickhouse.HostRegexp
-			if q := dbusercr.Spec.Clickhouse.Quota; q != nil {
-				dbuser.Quota = &database.Quota{
-					IntervalSeconds:         q.IntervalSeconds,
-					MaxQueries:              q.MaxQueries,
-					MaxResultRows:           q.MaxResultRows,
-					MaxExecutionTimeSeconds: q.MaxExecutionTimeSeconds,
-				}
+		// If allow existing is set to true, always execute UpdateOrCreate,
+		// otherwise follow the old logic
+		if existingUser {
+			log.Info("existing user management is allowed")
+			if err := database.SetPermissions(ctx, db, dbuser, adminCred); err != nil {
+				return r.manageError(ctx, dbusercr, err)
 			}
-			for _, g := range dbusercr.Spec.Clickhouse.ExtraGrants {
-				dbuser.ExtraGrants = append(dbuser.ExtraGrants,
-					database.Grant{Privileges: g.Privileges, On: g.On})
+			if err = r.addFinalizers(ctx, dbusercr, dbcr); err != nil {
+				return r.manageError(ctx, dbusercr, err)
 			}
-			// Adopt an existing credential by its sha256 hash: the user is
-			// created/altered with IDENTIFIED WITH sha256_hash, preserving the
-			// exact current password without ever handling plaintext.
-			if hf := dbusercr.Spec.Clickhouse.PasswordHashFrom; hf != nil {
-				hash, err := r.kubeHelper.GetValueFrom(ctx, "Secret", dbusercr.Namespace, hf.Name, hf.Key)
-				if err != nil {
-					return r.manageError(ctx, dbusercr, err, false)
-				}
-				dbuser.PasswordHash = hash
-			}
-		}
-		// If allow existing is set to true, db-operator will not force user creation
-		// and also when a user with that property is removed, user won't be removed
-		// from the database, instead only the permissions will be revoked
-		existingUser := false
-		// TODO: Remove this annotation
-		allowExistingRaw, ok := dbusercr.Annotations[consts.ALLOW_EXISTING_USER]
-		if ok {
-			log.Info("Annotation is deprecated, please use .spec.existingUser instead", "annotation", consts.ALLOW_EXISTING_USER)
-			existingUser, err = strconv.ParseBool(allowExistingRaw)
-			if err != nil {
-				log.Info(
-					"can't parse a value of an annotation into a bool, ignoring",
-					"annotation",
-					consts.ALLOW_EXISTING_USER,
-					"value",
-					allowExistingRaw,
-					"error",
-					err,
-				)
-			}
-		}
-
-		if len(dbusercr.Spec.ExistingUser) > 0 {
-			existingUser = true
-		}
-
-		if dbusercr.IsDeleted() {
-			if commonhelper.ContainsString(dbusercr.Finalizers, "dbuser."+dbusercr.Name) {
-				if err := r.handleTemplatedCredentials(ctx, dbcr, dbusercr, dbuser); err != nil {
-					return r.manageError(ctx, dbusercr, err, true)
-				}
-				if existingUser {
-					if err := database.RevokePermissions(ctx, db, dbuser, adminCred); err != nil {
-						log.Error(err, "failed revoking permissions")
-						return r.manageError(ctx, dbusercr, err, false)
-					}
-				} else {
-					if err := database.DeleteUser(ctx, db, dbuser, adminCred); err != nil {
-						log.Error(err, "failed deleting a user")
-						return r.manageError(ctx, dbusercr, err, false)
-					}
-				}
-				if err := r.kubeHelper.HandleDelete(ctx, userSecret); err != nil {
-					return r.manageError(ctx, dbusercr, err, false)
-				}
-				kci.RemoveFinalizer(&dbcr.ObjectMeta, "dbuser."+dbusercr.Name)
-				err = r.Update(ctx, dbcr)
-				if err != nil {
-					log.Error(err, "error resource updating")
-					return r.manageError(ctx, dbusercr, err, false)
-				}
-				kci.RemoveFinalizer(&dbusercr.ObjectMeta, "dbuser."+dbusercr.Name)
-				err = r.Update(ctx, dbusercr)
-				if err != nil {
-					log.Error(err, "error resource updating")
-					return r.manageError(ctx, dbusercr, err, false)
-				}
-			}
+			dbusercr.Status.Created = true
 		} else {
-			if !dbcr.Status.Status {
-				err := fmt.Errorf("database %s is not ready yet", dbcr.Name)
-				return r.manageError(ctx, dbusercr, err, true)
-			}
-
-			// If allow existing is set to true, always execute UpdateOrCreate,
-			// otherwise follow the old logic
-			if existingUser {
-				log.Info("existing user management is allowed")
-				if err := database.SetPermissions(ctx, db, dbuser, adminCred); err != nil {
-					return r.manageError(ctx, dbusercr, err, false)
+			if !dbusercr.Status.Created {
+				log.Info("creating a user", "name", dbusercr.GetName())
+				if err := database.CreateUser(ctx, db, dbuser, adminCred); err != nil {
+					return r.manageError(ctx, dbusercr, err)
 				}
 				if err = r.addFinalizers(ctx, dbusercr, dbcr); err != nil {
-					return r.manageError(ctx, dbusercr, err, false)
+					return r.manageError(ctx, dbusercr, err)
 				}
 				dbusercr.Status.Created = true
 			} else {
-				if !dbusercr.Status.Created {
-					log.Info("creating a user", "name", dbusercr.GetName())
-					if err := database.CreateUser(ctx, db, dbuser, adminCred); err != nil {
-						return r.manageError(ctx, dbusercr, err, false)
-					}
-					if err = r.addFinalizers(ctx, dbusercr, dbcr); err != nil {
-						return r.manageError(ctx, dbusercr, err, false)
-					}
-					dbusercr.Status.Created = true
-				} else {
-					log.Info("updating a user", "name", dbusercr.GetName())
-					if err := database.UpdateUser(ctx, db, dbuser, adminCred); err != nil {
-						return r.manageError(ctx, dbusercr, err, false)
-					}
+				log.Info("updating a user", "name", dbusercr.GetName())
+				if err := database.UpdateUser(ctx, db, dbuser, adminCred); err != nil {
+					return r.manageError(ctx, dbusercr, err)
 				}
 			}
-			if err := r.handleTemplatedCredentials(ctx, dbcr, dbusercr, dbuser); err != nil {
-				return r.manageError(ctx, dbusercr, err, true)
-			}
-			dbusercr.Status.OperatorVersion = commonhelper.OperatorVersion
-			dbusercr.Status.Status = true
-			dbusercr.Status.DatabaseName = dbusercr.Spec.DatabaseRef
 		}
+		if err := r.handleTemplatedCredentials(ctx, dbcr, dbusercr, dbuser); err != nil {
+			return r.manageError(ctx, dbusercr, err)
+		}
+		dbusercr.Status.OperatorVersion = commonhelper.OperatorVersion
+		dbusercr.Status.Status = true
+		dbusercr.Status.DatabaseName = dbusercr.Spec.DatabaseRef
+		dbusercr.Status.UserName = creds.Username
 	}
 	return reconcileResult, nil
+}
+
+func (r *DbUserReconciler) handleDbUserDelete(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database) (reconcile.Result, error) {
+	reconcileResult := reconcile.Result{RequeueAfter: r.Interval}
+	finalizer := "dbuser." + dbusercr.Name
+	if !commonhelper.ContainsString(dbusercr.Finalizers, finalizer) {
+		return reconcileResult, nil
+	}
+
+	userSecret, err := r.getDbUserSecret(ctx, dbusercr)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return r.manageError(ctx, dbusercr, err)
+	}
+	if k8serrors.IsNotFound(err) {
+		userSecret = nil
+	}
+
+	creds, err := dbUserDeleteCredentials(dbusercr, dbcr, userSecret)
+	if err != nil {
+		return r.manageError(ctx, dbusercr, err)
+	}
+
+	instance := &kindav1.DbInstance{}
+	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
+		return r.manageError(ctx, dbusercr, err)
+	}
+	db, dbuser, err := dbhelper.FetchDatabaseData(ctx, dbcr, creds, instance)
+	if err != nil {
+		return r.manageError(ctx, dbusercr, err)
+	}
+	existingUser := configureDbUser(ctx, dbusercr, dbuser, creds)
+
+	adminCred, err := r.getAdminCredentials(ctx, instance)
+	if err != nil {
+		return r.manageError(ctx, dbusercr, err)
+	}
+
+	if userSecret != nil {
+		if err := r.handleTemplatedCredentials(ctx, dbcr, dbusercr, dbuser); err != nil && !k8serrors.IsNotFound(err) {
+			return r.manageError(ctx, dbusercr, err)
+		}
+	}
+	if existingUser {
+		if err := database.RevokePermissions(ctx, db, dbuser, adminCred); err != nil {
+			return r.manageError(ctx, dbusercr, err)
+		}
+	} else if err := database.DeleteUser(ctx, db, dbuser, adminCred); err != nil {
+		return r.manageError(ctx, dbusercr, err)
+	}
+
+	if userSecret != nil {
+		if err := r.kubeHelper.HandleDelete(ctx, userSecret); err != nil && !k8serrors.IsNotFound(err) {
+			return r.manageError(ctx, dbusercr, err)
+		}
+	}
+
+	kci.RemoveFinalizer(&dbcr.ObjectMeta, finalizer)
+	if err := r.Update(ctx, dbcr); err != nil {
+		return r.manageError(ctx, dbusercr, err)
+	}
+	kci.RemoveFinalizer(&dbusercr.ObjectMeta, finalizer)
+	if err := r.Update(ctx, dbusercr); err != nil {
+		return r.manageError(ctx, dbusercr, err)
+	}
+
+	return reconcileResult, nil
+}
+
+func dbUserDeleteCredentials(dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database, userSecret *corev1.Secret) (database.Credentials, error) {
+	creds := database.Credentials{
+		Name:     dbcr.Status.DatabaseName,
+		Username: dbusercr.Status.UserName,
+	}
+	if userSecret != nil && (creds.Name == "" || creds.Username == "") {
+		secretCreds, err := parseDbUserSecretData(dbcr.Status.Engine, userSecret.Data)
+		if err != nil {
+			return creds, err
+		}
+		if creds.Name == "" {
+			creds.Name = secretCreds.Name
+		}
+		if creds.Username == "" {
+			creds.Username = secretCreds.Username
+		}
+	}
+	if creds.Username == "" {
+		username, err := dbhelper.GenerateDatabaseUsername(dbusercr.ObjectMeta, dbcr.Status.Engine, dbusercr.Spec.ExistingUser)
+		if err != nil {
+			return creds, err
+		}
+		creds.Username = username
+	}
+	if creds.Name == "" {
+		return creds, errors.New("database name is not recorded in status")
+	}
+
+	return creds, nil
+}
+
+func configureDbUser(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbuser *database.DatabaseUser, creds database.Credentials) bool {
+	log := log.FromContext(ctx)
+	if val, ok := dbusercr.Annotations[consts.GRANT_TO_ADMIN_ON_DELETE]; ok {
+		boolVal, err := strconv.ParseBool(val)
+		if err != nil {
+			log.Info("can't parse a value of an annotation into a bool, ignoring", "annotation", consts.GRANT_TO_ADMIN_ON_DELETE, "value", val, "error", err)
+		} else {
+			dbuser.GrantToAdminOnDelete = boolVal
+		}
+	}
+
+	dbuser.ExtraPrivileges = dbusercr.Spec.ExtraPrivileges
+	dbuser.GrantToAdmin = dbusercr.Spec.GrantToAdmin
+	dbuser.AccessType = dbusercr.Spec.AccessType
+	dbuser.Password = creds.Password
+	dbuser.Username = creds.Username
+
+	// Postgres-only: a schema owned by this user + its search_path. The
+	// operator (as the instance admin) provisions it declaratively, so
+	// shared-DB consumers stop relying on bootstrap DDL in migration Jobs.
+	dbuser.Schema = dbusercr.Spec.Schema
+	dbuser.SearchPath = dbusercr.Spec.SearchPath
+
+	// ClickHouse-only RBAC settings (quota / settings profile / host
+	// restriction / extra grants); only the ClickHouse handler reads them.
+	if ch := dbusercr.Spec.Clickhouse; ch != nil {
+		dbuser.Settings = ch.Settings
+		dbuser.HostRegexp = ch.HostRegexp
+		if q := ch.Quota; q != nil {
+			dbuser.Quota = &database.Quota{
+				IntervalSeconds:         q.IntervalSeconds,
+				MaxQueries:              q.MaxQueries,
+				MaxResultRows:           q.MaxResultRows,
+				MaxExecutionTimeSeconds: q.MaxExecutionTimeSeconds,
+			}
+		}
+		for _, g := range ch.ExtraGrants {
+			dbuser.ExtraGrants = append(dbuser.ExtraGrants, database.Grant{Privileges: g.Privileges, On: g.On})
+		}
+	}
+
+	existingUser := false
+	// TODO: Remove this annotation
+	if allowExistingRaw, ok := dbusercr.Annotations[consts.ALLOW_EXISTING_USER]; ok {
+		log.Info("Annotation is deprecated, please use .spec.existingUser instead", "annotation", consts.ALLOW_EXISTING_USER)
+		boolVal, err := strconv.ParseBool(allowExistingRaw)
+		if err != nil {
+			log.Info("can't parse a value of an annotation into a bool, ignoring", "annotation", consts.ALLOW_EXISTING_USER, "value", allowExistingRaw, "error", err)
+		} else {
+			existingUser = boolVal
+		}
+	}
+	if len(dbusercr.Spec.ExistingUser) > 0 {
+		existingUser = true
+	}
+
+	return existingUser
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -418,7 +468,7 @@ func (r *DbUserReconciler) getDbUserSecret(ctx context.Context, dbucr *kindav1be
 	return secret, nil
 }
 
-func (r *DbUserReconciler) manageError(ctx context.Context, dbucr *kindav1beta1.DbUser, issue error, requeue bool) (reconcile.Result, error) {
+func (r *DbUserReconciler) manageError(ctx context.Context, dbucr *kindav1beta1.DbUser, issue error) (reconcile.Result, error) {
 	log := log.FromContext(ctx)
 	dbucr.Status.Status = false
 	log.Error(issue, "an error occurred during the reconciliation")
@@ -501,20 +551,20 @@ func parseDbUserSecretData(engine string, data map[string][]byte) (database.Cred
 	}
 }
 
-func (r *DbUserReconciler) getAdminSecret(ctx context.Context, dbcr *kindav1beta1.Database) (*corev1.Secret, error) {
-	instance := kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, &instance); err != nil {
+func (r *DbUserReconciler) getAdminCredentials(ctx context.Context, instance *kindav1.DbInstance) (*database.DatabaseUser, error) {
+	username, err := helpers.GetValueFromSource(ctx, r.Client, instance.Spec.Auth.Username)
+	if err != nil {
+		return nil, err
+	}
+	password, err := helpers.GetValueFromSource(ctx, r.Client, instance.Spec.Auth.Password)
+	if err != nil {
 		return nil, err
 	}
 
-	// get database admin credentials
-	secret := &corev1.Secret{}
-
-	if err := r.Get(ctx, instance.Spec.AdminUserSecret.ToKubernetesType(), secret); err != nil {
-		return nil, err
-	}
-
-	return secret, nil
+	return &database.DatabaseUser{
+		Username: username,
+		Password: password,
+	}, nil
 }
 
 // If dbuser has a deletion timestamp, this function will remove all the templated fields from
@@ -554,7 +604,7 @@ func (r *DbUserReconciler) handleTemplatedCredentials(ctx context.Context, dbcr 
 	}
 
 	// We don't need dbuser here, because if it's not nil, templates will be built for the dbuser, not the database
-	instance := &kindav1beta1.DbInstance{}
+	instance := &kindav1.DbInstance{}
 	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
 		if deletedAndGone(err) {
 			return nil

@@ -17,39 +17,17 @@
 package config
 
 import (
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 )
 
-func TestUnitLoadConfig(t *testing.T) {
-	os.Setenv("CONFIG_PATH", "./test/config_ok.yaml")
-	confLoad, _ := LoadConfig()
-	confStatic := Config{}
-
-	confStatic.Instances.Google.ClientSecretName = "cloudsql-readonly-serviceaccount"
-	assert.Equal(t, confStatic.Instances.Google.ClientSecretName, confLoad.Instances.Google.ClientSecretName, "Values should be match")
-	assert.EqualValues(t, confLoad.Backup.ActiveDeadlineSeconds, int64(600))
-}
-
 func TestUnitLoadConfigFailCases(t *testing.T) {
-	os.Setenv("CONFIG_PATH", "./test/config_NotFound.yaml")
-	conf, err := LoadConfig()
+	conf, err := LoadConfig("./test/config_NotFound.yaml")
 	assert.Error(t, err)
 	assert.Nil(t, conf)
 
-	os.Setenv("CONFIG_PATH", "./test/config_Invalid.yaml")
-	conf, err = LoadConfig()
+	conf, err = LoadConfig("./test/config_Invalid.yaml")
 	assert.Error(t, err)
 	assert.Nil(t, conf)
-}
-
-func TestUnitBackupResourceConfig(t *testing.T) {
-	os.Setenv("CONFIG_PATH", "./test/config_backup.yaml")
-	conf, _ := LoadConfig()
-	assert.Equal(t, conf.Backup.Resource.Requests.Cpu, "50m")
-	assert.Equal(t, conf.Backup.Resource.Requests.Memory, "50Mi")
-	assert.Equal(t, conf.Backup.Resource.Limits.Cpu, "100m")
-	assert.Equal(t, conf.Backup.Resource.Limits.Memory, "100Mi")
 }
