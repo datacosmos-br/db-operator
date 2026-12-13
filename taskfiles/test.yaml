@@ -49,11 +49,27 @@ tasks:
     desc: Run clickhouse tests
     env:
       CLICKHOUSE_PASSWORD: qwertyu9
-      CLICKHOUSE_USER: admin
+      CLICKHOUSE_USER: '{{.CLICKHOUSE_USER | default "admin"}}'
       CLICKHOUSE_HOST: localhost
       CLICKHOUSE_PORT: 30900
-      CLICKHOUSE_CLUSTER: test_cluster
+      CLICKHOUSE_CLUSTER: '{{.CLICKHOUSE_CLUSTER | default "test_cluster"}}'
     cmd: go test -count=1 -tags tests -run "TestClickhouse" -skip "TestClickhouseCluster" ./...
+
+  clickhouse-altinity-wait:
+    desc: Wait for the Altinity-managed single-node ClickHouse to be ready
+    # helm --wait only confirms the CR was applied; the operator creates the
+    # pods asynchronously, so the test environment must wait for them here.
+    cmd: |
+      until kubectl get pods -l clickhouse.altinity.com/chi=clickhouse -n databases --no-headers 2>/dev/null | grep -q .; do sleep 5; done
+      kubectl wait --for=condition=Ready pod -l clickhouse.altinity.com/chi=clickhouse -n databases --timeout=600s
+
+  clickhouse-altinity:
+    desc: Run single-node tests against the Altinity-managed ClickHouse
+    cmds:
+      - task: clickhouse
+        vars:
+          CLICKHOUSE_USER: '{{.CLICKHOUSE_USER | default "dbo_admin"}}'
+          CLICKHOUSE_CLUSTER: '{{.CLICKHOUSE_CLUSTER | default "single"}}'
 
   clickhouse-cluster-wait:
     desc: Wait for the Altinity-managed ClickHouse cluster to be ready

@@ -20,11 +20,14 @@ environments:
             password: {{ env "POSTGRES_PASSWORD" | default "qwertyu9" }}
             nodePort: 30432
             imageTag: {{ env "POSTGRES_VERSION" | default 18 }}
+            az: {{ env "POSTGRES_SIMULATE_AZ" | default false }}
+            aws: {{ env "POSTGRES_SIMULATE_AWS" | default false }}
             ssl:
               enabled: true
               skipVerify: false
               clientCertificateAuth: true
           clickhouse:
+            operatorManaged: false
             installed: {{ env "CLICKHOUSE_INSTALL" | default false }}
             username: {{ env "CLICKHOUSE_USER" | default "admin" }}
             password: {{ env "CLICKHOUSE_PASSWORD" | default "qwertyu9" }}
@@ -40,11 +43,26 @@ environments:
             installed: {{ env "CLICKHOUSE_CLUSTER_INSTALL" | default false }}
             password: {{ env "CLICKHOUSE_PASSWORD" | default "qwertyu9" }}
             imageTag: {{ env "CLICKHOUSE_VERSION" | default "26.8" }}
+      - &testServicesDefaults
+        e2e: false
+        monitoring:
+          installed: false
+          grafana:
+            installed: true
+            user: admin
+            password: qwertyu9
+            nodePort: 30000
+        minio:
+          installed: false
+          username: admin
+          password: qwertyu9
+          nodePort: 30001
   postgres:
     kubeContext: kind-{{ (readFile "./kind-config.yaml" | fromYaml).name }}
     values:
       - *certManagerDefaults
       - *databaseDefaults
+      - *testServicesDefaults
       - certManager:
           installed: {{ env "CERT_MANAGER_INSTALL" | default false }}
         databases:
@@ -57,6 +75,7 @@ environments:
     values:
       - *certManagerDefaults
       - *databaseDefaults
+      - *testServicesDefaults
       - certManager:
           installed: {{ env "CERT_MANAGER_INSTALL" | default true }}
         databases:
@@ -70,6 +89,7 @@ environments:
     values:
       - *certManagerDefaults
       - *databaseDefaults
+      - *testServicesDefaults
       - certManager:
           installed: {{ env "CERT_MANAGER_INSTALL" | default false }}
         databases:
@@ -82,6 +102,7 @@ environments:
     values:
       - *certManagerDefaults
       - *databaseDefaults
+      - *testServicesDefaults
       - certManager:
           installed: {{ env "CERT_MANAGER_INSTALL" | default true }}
         databases:
@@ -94,8 +115,25 @@ environments:
     values:
       - *certManagerDefaults
       - *databaseDefaults
+      - *testServicesDefaults
       - certManager:
           installed: {{ env "CERT_MANAGER_INSTALL" | default false }}
         databases:
           clickhouse:
+            installed: true
+  clickhouse_altinity:
+    kubeContext: kind-{{ (readFile "./kind-config.yaml" | fromYaml).name }}
+    values:
+      - *certManagerDefaults
+      - *databaseDefaults
+      - *testServicesDefaults
+      - certManager:
+          installed: {{ env "CERT_MANAGER_INSTALL" | default false }}
+        databases:
+          clickhouse:
+            installed: true
+            operatorManaged: true
+            username: {{ env "CLICKHOUSE_USER" | default "dbo_admin" }}
+            cluster: {{ env "CLICKHOUSE_CLUSTER" | default "single" }}
+          clickhouseOperator:
             installed: true
