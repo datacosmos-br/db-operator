@@ -1,0 +1,101 @@
+environments:
+  default:
+    values:
+      - &certManagerDefaults
+        certManager:
+          installed: {{ env "CERT_MANAGER_INSTALL" | default true }}
+      - &databaseDefaults
+        databases:
+          mariadb:
+            installed: {{ env "MARIADB_INSTALL" | default false }}
+            nodePort: 30306
+            rootPassword: {{ env "MYSQL_PASSWORD" | default "qwertyu9"}}
+            imageTag: {{ env "MARIADB_VERSION" | default 12 }}
+            ssl:
+              enabled: false
+              skipVerify: false
+          postgres:
+            installed: {{ env "POSTGRES_INSTALL" | default false }}
+            username: {{ env "POSTGRES_USER" | default "db-operator" }}
+            password: {{ env "POSTGRES_PASSWORD" | default "qwertyu9" }}
+            nodePort: 30432
+            imageTag: {{ env "POSTGRES_VERSION" | default 18 }}
+            ssl:
+              enabled: true
+              skipVerify: false
+              clientCertificateAuth: true
+          clickhouse:
+            installed: {{ env "CLICKHOUSE_INSTALL" | default false }}
+            username: {{ env "CLICKHOUSE_USER" | default "admin" }}
+            password: {{ env "CLICKHOUSE_PASSWORD" | default "qwertyu9" }}
+            nativeNodePort: 30900
+            httpNodePort: 30123
+            imageTag: {{ env "CLICKHOUSE_VERSION" | default "26.8" }}
+            cluster: {{ env "CLICKHOUSE_CLUSTER" | default "test_cluster" }}
+          # The Altinity operator reconciles the multi-node ClickHouse cluster
+          # used by the TestClickhouseCluster suite.
+          clickhouseOperator:
+            installed: {{ env "CLICKHOUSE_CLUSTER_INSTALL" | default false }}
+          clickhouseCluster:
+            installed: {{ env "CLICKHOUSE_CLUSTER_INSTALL" | default false }}
+            password: {{ env "CLICKHOUSE_PASSWORD" | default "qwertyu9" }}
+            imageTag: {{ env "CLICKHOUSE_VERSION" | default "26.8" }}
+  postgres:
+    kubeContext: kind-{{ (readFile "./kind-config.yaml" | fromYaml).name }}
+    values:
+      - *certManagerDefaults
+      - *databaseDefaults
+      - certManager:
+          installed: {{ env "CERT_MANAGER_INSTALL" | default false }}
+        databases:
+          postgres:
+            installed: true
+            ssl:
+              enabled: false
+  postgres_ssl:
+    kubeContext: kind-{{ (readFile "./kind-config.yaml" | fromYaml).name }}
+    values:
+      - *certManagerDefaults
+      - *databaseDefaults
+      - certManager:
+          installed: {{ env "CERT_MANAGER_INSTALL" | default true }}
+        databases:
+          postgres:
+            installed: true
+            ssl:
+              enabled: true
+              clientCertificateAuth: false
+  mariadb:
+    kubeContext: kind-{{ (readFile "./kind-config.yaml" | fromYaml).name }}
+    values:
+      - *certManagerDefaults
+      - *databaseDefaults
+      - certManager:
+          installed: {{ env "CERT_MANAGER_INSTALL" | default false }}
+        databases:
+          mariadb:
+            installed: true
+            ssl:
+              enabled: false
+  mariadb_ssl:
+    kubeContext: kind-{{ (readFile "./kind-config.yaml" | fromYaml).name }}
+    values:
+      - *certManagerDefaults
+      - *databaseDefaults
+      - certManager:
+          installed: {{ env "CERT_MANAGER_INSTALL" | default true }}
+        databases:
+          mariadb:
+            installed: true
+            ssl:
+              enabled: true
+  clickhouse:
+    kubeContext: kind-{{ (readFile "./kind-config.yaml" | fromYaml).name }}
+    values:
+      - *certManagerDefaults
+      - *databaseDefaults
+      - certManager:
+          installed: {{ env "CERT_MANAGER_INSTALL" | default false }}
+        databases:
+          clickhouse:
+            installed: true
