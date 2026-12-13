@@ -169,11 +169,11 @@ func EnsureLabel(ctx context.Context, c client.Client, obj client.Object, key st
 
 func EnsureLabelRemoved(ctx context.Context, c client.Client, obj client.Object, key string, value string) error {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}, obj); err != nil {
-		return err
+		return client.IgnoreNotFound(err)
 	}
 	labels := obj.GetLabels()
-	if labels == nil {
-		labels = make(map[string]string)
+	if labels[key] != value {
+		return nil
 	}
 
 	delete(labels, key)

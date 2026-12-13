@@ -910,7 +910,7 @@ func TestPostgresReadOnlyUserLifecycleRDSIAMImpersonateWorkaround(t *testing.T) 
 	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
 	assert.NoError(t, p.execAsUser(ctx, insert, dbu))
 	assert.NoError(t, p.execAsUser(ctx, "SELECT * FROM permtest.test_1", readonlyUser))
-	assert.Error(t, p.execAsUser(ctx, insert, readonlyUser))
+	assert.Error(t, p.execAsUser(ctx, "INSERT INTO permtest.test_1 VALUES (2, 'test-2')", readonlyUser))
 
 	assert.NoError(t, p.revokePermissions(ctx, admin, readonlyUser))
 	assert.NoError(t, p.deleteUser(ctx, admin, readonlyUser))

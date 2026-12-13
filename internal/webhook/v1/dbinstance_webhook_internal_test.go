@@ -92,6 +92,42 @@ func TestUnitValidatePasswordValue(t *testing.T) {
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, ErrPasswordNotFromSec)
 	})
+
+	t.Run("Error: missing or ambiguous secret reference", func(t *testing.T) {
+		for _, val := range []*kindav1.ValueSource{
+			{},
+			{ValueFrom: &kindav1.ValueFrom{}},
+			{ValueFrom: &kindav1.ValueFrom{SecretKeyRef: &kindav1.SecretOrCMRef{}}},
+			{Value: &name, ValueFrom: &kindav1.ValueFrom{
+				SecretKeyRef: &kindav1.SecretOrCMRef{Namespace: &namespace, Name: &name, Key: &key},
+			}},
+			{ValueFrom: &kindav1.ValueFrom{
+				SecretKeyRef:    &kindav1.SecretOrCMRef{Namespace: &namespace, Name: &name, Key: &key},
+				ConfigMapKeyRef: &kindav1.SecretOrCMRef{},
+			}},
+		} {
+			assert.ErrorIs(t, validatePasswordValue(val), ErrPasswordNotFromSec)
+		}
+	})
+
+	t.Run("Error: incomplete secret reference", func(t *testing.T) {
+		empty := ""
+		for _, field := range []string{"namespace", "name", "key"} {
+			for _, value := range []*string{nil, &empty} {
+				ref := &kindav1.SecretOrCMRef{Namespace: &namespace, Name: &name, Key: &key}
+				switch field {
+				case "namespace":
+					ref.Namespace = value
+				case "name":
+					ref.Name = value
+				case "key":
+					ref.Key = value
+				}
+				val := &kindav1.ValueSource{ValueFrom: &kindav1.ValueFrom{SecretKeyRef: ref}}
+				assert.ErrorIs(t, validatePasswordValue(val), ErrPasswordNotFromSec, field)
+			}
+		}
+	})
 }
 
 func TestUnitValidateSpec(t *testing.T) {

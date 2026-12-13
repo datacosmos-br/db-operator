@@ -238,13 +238,15 @@ func SuiteControllersDBInstance(t *testing.T, instance *SuiteDbInstanace) {
 	var currentExpectedTTL time.Time
 	var r func() *controller.DbInstanceReconciler
 
-	t.Run("Prepare the environment", func(t *testing.T) {
+	if !t.Run("Prepare the environment", func(t *testing.T) {
 		HelmfileApply(t, instance.Env)
 		env = testutils.BootstrapTestEnv(t)
 		r = func() *controller.DbInstanceReconciler {
 			return &controller.DbInstanceReconciler{Client: env.Client, Interval: interval, Conf: ctrlCfg}
 		}
-	})
+	}) {
+		return
+	}
 
 	t.Cleanup(func() {
 		testutils.TearDownTestEnv(t, env)

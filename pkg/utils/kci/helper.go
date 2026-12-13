@@ -80,7 +80,9 @@ func Retry(attempts int, intervals time.Duration, fn func() error) error {
 
 // GenerateChecksum generates hash value of given interface
 func GenerateChecksum(v interface{}) (string, error) {
-	hash, err := hashstructure.Hash(v, hashstructure.FormatV2, nil)
+	// Keep the persisted annotation/status protocol stable across the module upgrade.
+	// FormatV2 requires an explicit migration before it can replace these hashes.
+	hash, err := hashstructure.Hash(v, hashstructure.FormatV1, nil)
 	if err != nil {
 		return "", err
 	}

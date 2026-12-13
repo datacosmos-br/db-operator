@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
@@ -350,8 +351,16 @@ func (r *DbInstanceReconciler) labelReferencedResources(ctx context.Context, dbi
 
 	var staleReferences []string
 	for _, e := range dbin.Status.WatchedResources {
-		if _, ok := currentReferences[e]; !ok {
-			staleReferences = append(staleReferences, e)
+		entries := []string{e}
+		parts := strings.Split(e, "/")
+		if len(parts) == 3 && parts[0] == "" && parts[1] != "" && parts[2] != "" {
+			// Typed clients previously persisted entries without a TypeMeta kind.
+			entries = []string{"Secret" + e, "ConfigMap" + e}
+		}
+		for _, entry := range entries {
+			if _, ok := currentReferences[entry]; !ok {
+				staleReferences = append(staleReferences, entry)
+			}
 		}
 	}
 

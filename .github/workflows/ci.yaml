@@ -34,7 +34,7 @@ jobs:
           helm-version: v4.3.3
           helm-plugins: ""
           helmfile-args: --version
-      - name: Render test environments
+      - name: Render Helmfile state and local charts
         working-directory: helmfile
         run: |
           for environment in default postgres postgres_ssl mariadb mariadb_ssl clickhouse clickhouse_altinity; do

@@ -25,7 +25,7 @@ DB Operator provides following features:
 
 ```
 helm repo add db-operator https://db-operator.github.io/charts/
-helm install --name my-release db-operator/db-operator
+helm install my-release db-operator/db-operator
 ```
 
 To see more options of helm values, [see the chart repo]([https://github.com/db-operator/charts/tree/main/charts/db-operator])

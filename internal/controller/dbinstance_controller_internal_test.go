@@ -409,6 +409,58 @@ func TestUnitReconcilerSuite(t *testing.T) {
 			assert.NoError(t, err)
 		})
 
+		t.Run("Legacy current references keep their labels", func(t *testing.T) {
+			instance := dbinstance.DeepCopy()
+			instance.Status.WatchedResources = []string{
+				fmt.Sprintf("/%s/%s", namespace, secretName),
+				fmt.Sprintf("/%s/%s", namespace, configMapName),
+			}
+			reconciler := r()
+			assert.NoError(t, reconciler.labelReferencedResources(t.Context(), instance))
+			assert.ElementsMatch(t, []string{
+				fmt.Sprintf("Secret/%s/%s", namespace, secretName),
+				fmt.Sprintf("ConfigMap/%s/%s", namespace, configMapName),
+			}, instance.Status.WatchedResources)
+			for _, obj := range []client.Object{secret.DeepCopy(), configMap.DeepCopy()} {
+				assert.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(obj), obj))
+				assert.Equal(t, instance.Name, obj.GetLabels()[consts.DBINSTANCE_NAME_LABEL_KEY])
+			}
+		})
+
+		t.Run("Legacy stale references remove only owned labels", func(t *testing.T) {
+			instance := dbinstance.DeepCopy()
+			instance.Status.WatchedResources = []string{
+				fmt.Sprintf("/%s/%s", namespace, configMapNameStale),
+			}
+			reconciler := r()
+			assert.NoError(t, reconciler.labelReferencedResources(t.Context(), instance))
+			stale := configMapStale.DeepCopy()
+			assert.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(stale), stale))
+			assert.NotContains(t, stale.Labels, consts.DBINSTANCE_NAME_LABEL_KEY)
+		})
+
+		t.Run("Legacy ambiguous kind preserves another instance label", func(t *testing.T) {
+			instance := dbinstance.DeepCopy()
+			instance.Status.WatchedResources = []string{fmt.Sprintf("/%s/%s", namespace, secretName)}
+			other := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name: secretName, Namespace: namespace,
+				Labels: map[string]string{consts.DBINSTANCE_NAME_LABEL_KEY: "another-instance"},
+			}}
+			reconciler := &DbInstanceReconciler{Client: fake.NewClientBuilder().
+				WithObjects(secret.DeepCopy(), configMap.DeepCopy(), other.DeepCopy()).Build()}
+			assert.NoError(t, reconciler.labelReferencedResources(t.Context(), instance))
+			assert.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(other), other))
+			assert.Equal(t, "another-instance", other.Labels[consts.DBINSTANCE_NAME_LABEL_KEY])
+		})
+
+		t.Run("Malformed legacy references remain errors", func(t *testing.T) {
+			for _, entry := range []string{"//name", "/namespace/", "/namespace/name/extra"} {
+				instance := dbinstance.DeepCopy()
+				instance.Status.WatchedResources = []string{entry}
+				assert.Error(t, r().labelReferencedResources(t.Context(), instance), entry)
+			}
+		})
+
 		t.Run("Stale resource detection wrong kind", func(t *testing.T) {
 			dbinstance := dbinstance.DeepCopy()
 			dbinstance.Status.WatchedResources = []string{fmt.Sprintf("WrongKind/%s/%s", configMapStale.Namespace, configMapStale.Name)}

@@ -90,7 +90,11 @@ func validatePasswordValue(val *kindarocksv1.ValueSource) error {
 		return ErrPasswordNotFromSec
 	}
 
-	if val.ValueFrom != nil && val.ValueFrom.ConfigMapKeyRef != nil {
+	if val.ValueFrom == nil || val.ValueFrom.ConfigMapKeyRef != nil || val.ValueFrom.SecretKeyRef == nil {
+		return ErrPasswordNotFromSec
+	}
+	ref := val.ValueFrom.SecretKeyRef
+	if ref.Namespace == nil || *ref.Namespace == "" || ref.Name == nil || *ref.Name == "" || ref.Key == nil || *ref.Key == "" {
 		return ErrPasswordNotFromSec
 	}
 

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/mod/semver"
 	"k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/scheme"
 	"k8s.io/client-go/rest"
@@ -76,7 +77,7 @@ func BootstrapTestEnv(t *testing.T) *EnvTest {
 
 	var err error
 	k8sBin, err := LatestK8sAssetsDir(filepath.Join("..", "..", "bin", "k8s"))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	env.TestEnv = &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
@@ -85,23 +86,23 @@ func BootstrapTestEnv(t *testing.T) *EnvTest {
 	}
 
 	env.Config, err = env.TestEnv.Start()
-	assert.NoError(t, err)
-	assert.NotNil(t, env.Config)
+	require.NoError(t, err)
+	require.NotNil(t, env.Config)
 
 	err = corev1.AddToScheme(scheme.Scheme)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	err = kindarocksv1beta1.AddToScheme(scheme.Scheme)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	err = kindav1.AddToScheme(scheme.Scheme)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	//+kubebuilder:scaffold:scheme
 
 	env.Client, err = client.New(env.Config, client.Options{Scheme: scheme.Scheme})
-	assert.NoError(t, err)
-	assert.NotNil(t, env.Client)
+	require.NoError(t, err)
+	require.NotNil(t, env.Client)
 	return &env
 }
 

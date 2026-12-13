@@ -17,17 +17,17 @@ spec:
       # Dedicated admin user for the operator / integration-test client.
       # The built-in `default` user is left untouched for the Altinity
       # operator's own intra-cluster use.
-      # access_management gives this XML-defined user full DDL access plus the
-      # ability to manage users/roles/grants/quotas — the same configuration
-      # the Altinity operator uses for its own `clickhouse_operator` user, and
-      # compatible across every supported ClickHouse version (no `grants`
-      # element, which older versions reject).
+      # SQL access management and named-collection privileges let this user
+      # delegate the permissions exercised by the integration tests.
       {{ printf "%s/password" .Values.auth.username | quote }}: {{ .Values.auth.password | quote }}
       {{ printf "%s/profile" .Values.auth.username | quote }}: default
       {{ printf "%s/networks/ip" .Values.auth.username | quote }}:
         - "0.0.0.0/0"
         - "::/0"
       {{ printf "%s/access_management" .Values.auth.username | quote }}: "1"
+      {{ printf "%s/named_collection_control" .Values.auth.username | quote }}: "1"
+      {{ printf "%s/show_named_collections" .Values.auth.username | quote }}: "1"
+      {{ printf "%s/show_named_collections_secrets" .Values.auth.username | quote }}: "1"
     clusters:
       - name: {{ .Values.cluster.name | quote }}
         layout:
