@@ -1,0 +1,19 @@
+# Default values for the single-node ClickHouse test chart.
+# The chart declares a ClickHouseInstallation; the Altinity operator (installed
+# separately) reconciles it.
+
+image:
+  repository: clickhouse/clickhouse-server
+  tag: "26.3"
+
+# Credentials for the dedicated integration-test administrator.
+auth:
+  username: dbo_admin
+  password: qwertyu9
+
+cluster:
+  name: single
+
+# NodePort for the ClickHouse service (native protocol).
+service:
+  nodePort: 30900

@@ -103,34 +103,34 @@ func (ch ClickHouse) executeExec(ctx context.Context, database, query string, ad
 	return err
 }
 
-func (ch ClickHouse) isDbExist(ctx context.Context, admin *DatabaseUser) bool {
+func (ch ClickHouse) isDbExist(ctx context.Context, admin *DatabaseUser) (bool, error) {
 	check := fmt.Sprintf("SELECT name FROM system.databases WHERE name = '%s'", ch.Database)
 
 	return ch.isRowExist(ctx, "default", check, admin.Username, admin.Password)
 }
 
-func (ch ClickHouse) isUserExist(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) bool {
+func (ch ClickHouse) isUserExist(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) (bool, error) {
 	check := fmt.Sprintf("SELECT name FROM system.users WHERE name = '%s'", user.Username)
 
 	return ch.isRowExist(ctx, "default", check, admin.Username, admin.Password)
 }
 
-func (ch ClickHouse) isRowExist(ctx context.Context, database, query, user, password string) bool {
-	log := log.FromContext(ctx)
+func (ch ClickHouse) isRowExist(ctx context.Context, database, query, user, password string) (bool, error) {
 	db, err := ch.getDbConn(database, user, password)
 	if err != nil {
-		log.Error(err, "failed to open a db connection")
-		return false
+		return false, err
 	}
 	defer db.Close()
 
 	var name string
 	err = db.QueryRowContext(ctx, query).Scan(&name)
-	if err != nil {
-		log.V(2).Info("failed executing query", "error", err)
-		return false
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	return true
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Functions that implement the `Database` interface
@@ -147,7 +147,9 @@ func (ch ClickHouse) CheckStatus(ctx context.Context, user *DatabaseUser) error 
 	if err != nil {
 		return fmt.Errorf("db conn test failed - failed to execute query: %s", err)
 	}
-	res.Close()
+	if err := res.Close(); err != nil {
+		return fmt.Errorf("db conn test failed - failed to close the result: %s", err)
+	}
 
 	return nil
 }
@@ -226,7 +228,12 @@ func (ch ClickHouse) createDatabase(ctx context.Context, admin *DatabaseUser) er
 		}))
 	}
 
-	if !ch.isDbExist(ctx, admin) {
+	exists, err := ch.isDbExist(ctx, admin)
+	if err != nil {
+		log.Error(err, "failed checking ClickHouse database existence")
+		return err
+	}
+	if !exists {
 		if err := ch.executeExec(execCtx, "default", create, admin); err != nil {
 			log.Error(err, "failed creating ClickHouse database")
 			return err
@@ -240,7 +247,12 @@ func (ch ClickHouse) deleteDatabase(ctx context.Context, admin *DatabaseUser) er
 	log := log.FromContext(ctx)
 	drop := fmt.Sprintf("DROP DATABASE IF EXISTS `%s`%s", ch.Database, ch.onCluster())
 
-	if ch.isDbExist(ctx, admin) {
+	exists, err := ch.isDbExist(ctx, admin)
+	if err != nil {
+		log.Error(err, "failed checking ClickHouse database existence")
+		return err
+	}
+	if exists {
 		if err := ch.executeExec(ctx, "default", drop, admin); err != nil {
 			log.Error(err, "failed dropping ClickHouse database")
 			return err
@@ -470,7 +482,12 @@ func (ch ClickHouse) dropRBACObjects(ctx context.Context, admin *DatabaseUser, u
 
 func (ch ClickHouse) revokePermissions(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	if !ch.isUserExist(ctx, admin, user) {
+	exists, err := ch.isUserExist(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking ClickHouse user existence")
+		return err
+	}
+	if !exists {
 		return nil
 	}
 
@@ -541,4 +558,41 @@ func (ch ClickHouse) deleteUser(ctx context.Context, admin *DatabaseUser, user *
 	}
 
 	return nil
+}
+
+func (ch ClickHouse) GetServerVersion(ctx context.Context, user *DatabaseUser) (string, error) {
+	return ch.QueryAsUser(ctx, "SELECT version()", user)
+}
+
+func (ch ClickHouse) listNames(ctx context.Context, user *DatabaseUser, query string) ([]string, error) {
+	db, err := ch.getDbConn(ch.Database, user.Username, user.Password)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+
+	return names, rows.Err()
+}
+
+func (ch ClickHouse) ListDatabases(ctx context.Context, user *DatabaseUser) ([]string, error) {
+	return ch.listNames(ctx, user, "SELECT name FROM system.databases ORDER BY name")
+}
+
+func (ch ClickHouse) ListUsers(ctx context.Context, user *DatabaseUser) ([]string, error) {
+	return ch.listNames(ctx, user, "SELECT name FROM system.users ORDER BY name")
 }

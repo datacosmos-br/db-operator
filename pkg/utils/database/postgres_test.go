@@ -216,11 +216,11 @@ func TestPostgresUserSchemaOwnership(t *testing.T) {
 	assert.NoError(t, p.createOrUpdateUser(context.TODO(), admin, dbu))
 
 	ownedByUser := "SELECT 1 FROM pg_namespace n JOIN pg_roles r ON n.nspowner = r.oid WHERE n.nspname = 'appschema' AND r.rolname = 'schemauser'"
-	assert.True(t, p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password),
+	assert.True(t, requireNoErr(t)(p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password)),
 		"schema appschema must be owned by schemauser")
 
 	searchPathSet := "SELECT 1 FROM pg_db_role_setting s JOIN pg_roles r ON s.setrole = r.oid JOIN pg_database d ON s.setdatabase = d.oid WHERE r.rolname = 'schemauser' AND d.datname = 'schemaownertest' AND array_to_string(s.setconfig, ',') LIKE '%search_path=appschema, public%'"
-	assert.True(t, p.isRowExist(context.TODO(), p.Database, searchPathSet, admin.Username, admin.Password),
+	assert.True(t, requireNoErr(t)(p.isRowExist(context.TODO(), p.Database, searchPathSet, admin.Username, admin.Password)),
 		"schemauser search_path must default to [appschema, public]")
 
 	// The user owns its schema, so it can create objects there with the
@@ -229,7 +229,7 @@ func TestPostgresUserSchemaOwnership(t *testing.T) {
 
 	// Idempotent: a second reconcile must not error.
 	assert.NoError(t, p.setUserPermission(context.TODO(), admin, dbu))
-	assert.True(t, p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password),
+	assert.True(t, requireNoErr(t)(p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password)),
 		"schema ownership must remain stable across reconciles")
 }
 
@@ -257,7 +257,7 @@ func TestPostgresUserSchemaOwnershipConvergesDrift(t *testing.T) {
 	assert.NoError(t, p.createOrUpdateUser(context.TODO(), admin, dbu))
 
 	ownedByUser := "SELECT 1 FROM pg_namespace n JOIN pg_roles r ON n.nspowner = r.oid WHERE n.nspname = 'driftschema' AND r.rolname = 'driftuser'"
-	assert.True(t, p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password),
+	assert.True(t, requireNoErr(t)(p.isRowExist(context.TODO(), p.Database, ownedByUser, admin.Username, admin.Password)),
 		"pre-existing schema owner must converge to driftuser")
 }
 
@@ -743,6 +743,14 @@ func TestPostgresDeleteUser(t *testing.T) {
 	assert.NoErrorf(t, err, "Unexpected error %v", err)
 }
 
+func TestPostgresTestGetServerVersion(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, _ := testPostgres()
+	got, err := p.GetServerVersion(t.Context(), admin)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, got)
+}
+
 func TestPostgresDeleteDatabase(t *testing.T) {
 	admin := getPostgresAdmin()
 	p, _ := testPostgres()
@@ -841,4 +849,70 @@ func TestPostgresPresentConnectionForce(t *testing.T) {
 	time.Sleep(5 * time.Second)
 	err := p.deleteDatabase(t.Context(), admin)
 	assert.NoError(t, err)
+}
+
+func TestPostgresExecSettingRoleKeepsRoleOnSameConnection(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, _ := testPostgres()
+	ctx := context.TODO()
+
+	role := &DatabaseUser{
+		Username:   "setting_role_target",
+		Password:   "123123",
+		AccessType: ACCESS_TYPE_READONLY,
+	}
+	assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "setting_role_target";`, admin))
+	assert.NoError(t, p.executeExec(ctx, "postgres", `CREATE ROLE "setting_role_target" LOGIN PASSWORD '123123';`, admin))
+	defer func() {
+		assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "setting_role_target";`, admin))
+	}()
+
+	// Fails if the second statement lands on a new connection without the role.
+	query := `DO $$ BEGIN IF current_user <> 'setting_role_target' THEN RAISE EXCEPTION 'role not set on second statement, current_user=%', current_user; END IF; END $$;`
+	err := p.execSettingRole(ctx, "postgres", query, role, admin)
+	assert.NoError(t, err)
+}
+
+func TestPostgresReadOnlyUserLifecycleRDSIAMImpersonateWorkaround(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, dbu := testPostgres()
+	dbu.GrantToAdmin = false
+	p.Database = "rdsiamtest"
+	p.Schemas = []string{"permtest"}
+	p.RDSIAMImpersonateWorkaround = true
+	ctx := context.TODO()
+
+	assert.NoError(t, p.createDatabase(ctx, admin))
+	assert.NoError(t, p.createSchemas(ctx, admin))
+	exists, err := p.isUserExist(ctx, admin, dbu)
+	assert.NoError(t, err)
+	if exists {
+		assert.NoError(t, p.setUserPermission(ctx, admin, dbu))
+	} else {
+		assert.NoError(t, p.createUser(ctx, admin, dbu))
+	}
+	readonlyUser := &DatabaseUser{
+		Username:     "rdsreadonly",
+		Password:     "123123",
+		AccessType:   ACCESS_TYPE_READONLY,
+		GrantToAdmin: true,
+	}
+
+	assert.NoError(t, p.createUser(ctx, admin, readonlyUser))
+	assert.NoError(t, p.updateUser(ctx, admin, readonlyUser))
+
+	// Default privileges from the workaround must apply to new objects.
+	createTable := `CREATE TABLE permtest.test_1 (
+		role_id serial PRIMARY KEY,
+		role_name VARCHAR (255) UNIQUE NOT NULL
+	  );`
+	assert.NoError(t, p.execAsUser(ctx, createTable, dbu))
+	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
+	assert.NoError(t, p.execAsUser(ctx, insert, dbu))
+	assert.NoError(t, p.execAsUser(ctx, "SELECT * FROM permtest.test_1", readonlyUser))
+	assert.Error(t, p.execAsUser(ctx, "INSERT INTO permtest.test_1 VALUES (2, 'test-2')", readonlyUser))
+
+	assert.NoError(t, p.revokePermissions(ctx, admin, readonlyUser))
+	assert.NoError(t, p.deleteUser(ctx, admin, readonlyUser))
+	assert.NoError(t, p.deleteDatabase(ctx, admin))
 }

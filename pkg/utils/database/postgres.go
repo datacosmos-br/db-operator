@@ -67,6 +67,10 @@ type Postgres struct {
 	// If true, databases with active connections will be
 	// forcefully removed.
 	ForceDelete bool
+	// testExec and testUserExists stand in for the live server in unit tests.
+	// Production leaves both nil.
+	testExec       func(ctx context.Context, database, query string, admin *DatabaseUser) error
+	testUserExists func(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) (bool, error)
 }
 
 const postgresDefaultSSLMode = "disable"
@@ -117,7 +121,15 @@ func (p Postgres) getDbConn(dbname, user, password string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sql.Open: %v", err)
 	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
+	db.SetConnMaxLifetime(1 * time.Second)
 
+	if err := db.Ping(); err != nil {
+		db.Close()
+		db = nil
+		return nil, err
+	}
 	return db, err
 }
 
@@ -134,6 +146,65 @@ func (p Postgres) executeExec(ctx context.Context, database, query string, admin
 	defer db.Close()
 	_, err = db.ExecContext(ctx, query)
 
+	return err
+}
+
+func (p Postgres) exec(ctx context.Context, database, query string, admin *DatabaseUser) error {
+	if p.testExec != nil {
+		return p.testExec(ctx, database, query, admin)
+	}
+	return p.executeExec(ctx, database, query, admin)
+}
+
+func (p Postgres) userExists(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) (bool, error) {
+	if p.testUserExists != nil {
+		return p.testUserExists(ctx, admin, user)
+	}
+	return p.isUserExist(ctx, admin, user)
+}
+
+func postgresDropOwnedStatement(username string, cascade bool) string {
+	stmt := fmt.Sprintf("DROP OWNED BY \"%s\"", username)
+	if cascade {
+		stmt += " CASCADE"
+	}
+	return stmt + ";"
+}
+
+// postgresDependentObjectsStillExist reports PostgreSQL 2BP01
+// (dependent_objects_still_exist). DROP OWNED BY without CASCADE and DROP USER
+// both return it when other objects still depend on the role's objects.
+func postgresDependentObjectsStillExist(err error) bool {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		return pqErr.Code == "2BP01"
+	}
+	return false
+}
+
+// postgresInvalidSchemaName reports PostgreSQL 3F000 (invalid_schema_name).
+func postgresInvalidSchemaName(err error) bool {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		return pqErr.Code == "3F000"
+	}
+	return false
+}
+
+// grantOnSchema applies grantSQL. When that schema is absent, it creates the
+// requested schema and retries the same grant once.
+func (p Postgres) grantOnSchema(ctx context.Context, admin *DatabaseUser, schema, grantSQL string) error {
+	err := p.exec(ctx, p.Database, grantSQL, admin)
+	if err == nil {
+		return nil
+	}
+	if postgresInvalidSchemaName(err) {
+		createSchema := fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s;", pq.QuoteIdentifier(schema))
+		if createErr := p.exec(ctx, p.Database, createSchema, admin); createErr != nil {
+			return createErr
+		}
+		return p.exec(ctx, p.Database, grantSQL, admin)
+	}
 	return err
 }
 
@@ -163,48 +234,57 @@ func (p Postgres) execSettingRole(ctx context.Context, database, query string, u
 		log.Error(err, "failed to open a db connection")
 		return err
 	}
-	_, err = db.ExecContext(ctx, setUserRole)
+	defer db.Close()
+
+	// Run both statements on one dedicated connection so SET ROLE stays in effect.
+	conn, err := db.Conn(ctx)
 	if err != nil {
+		log.Error(err, "failed to acquire a dedicated db connection")
+		return err
+	}
+	defer conn.Close()
+
+	if _, err = conn.ExecContext(ctx, setUserRole); err != nil {
 		log.Error(err, "failed to set role", "query", setUserRole)
 		return err
 	}
+	if _, err = conn.ExecContext(ctx, query); err != nil {
+		return err
+	}
 
-	defer db.Close()
-	_, err = db.ExecContext(ctx, query)
-
-	return err
+	return nil
 }
 
-func (p Postgres) isDbExist(ctx context.Context, admin *DatabaseUser) bool {
+func (p Postgres) isDbExist(ctx context.Context, admin *DatabaseUser) (bool, error) {
 	check := fmt.Sprintf("SELECT 1 FROM pg_database WHERE datname = '%s';", p.Database)
 
 	return p.isRowExist(ctx, "postgres", check, admin.Username, admin.Password)
 }
 
-func (p Postgres) isUserExist(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) bool {
+func (p Postgres) isUserExist(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) (bool, error) {
 	check := fmt.Sprintf("SELECT 1 FROM pg_user WHERE usename = '%s';", user.Username)
 
 	return p.isRowExist(ctx, "postgres", check, admin.Username, admin.Password)
 }
 
-func (p Postgres) isRowExist(ctx context.Context, database, query, user, password string) bool {
-	log := log.FromContext(ctx)
+func (p Postgres) isRowExist(ctx context.Context, database, query, user, password string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, postgresQueryTimeout)
 	defer cancel()
 	db, err := p.getDbConn(database, user, password)
 	if err != nil {
-		log.Error(err, "failed to open a db connection")
-		return false
+		return false, err
 	}
 	defer db.Close()
 
 	var name string
 	err = db.QueryRowContext(ctx, query).Scan(&name)
-	if err != nil {
-		log.V(2).Info("failed executing query", "error", err)
-		return false
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	return true
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (p Postgres) dropPublicSchema(ctx context.Context, admin *DatabaseUser) error {
@@ -237,13 +317,21 @@ func (p Postgres) createSchemas(ctx context.Context, actor *DatabaseUser) error 
 func (p Postgres) checkSchemas(ctx context.Context, user *DatabaseUser) error {
 	if p.DropPublicSchema {
 		query := "SELECT 1 FROM pg_cataLog.pg_namespace WHERE nspname = 'public';"
-		if p.isRowExist(ctx, p.Database, query, user.Username, user.Password) {
+		exists, err := p.isRowExist(ctx, p.Database, query, user.Username, user.Password)
+		if err != nil {
+			return err
+		}
+		if exists {
 			return fmt.Errorf("schema public still exists")
 		}
 	}
 	for _, s := range p.Schemas {
 		query := fmt.Sprintf("SELECT 1 FROM pg_cataLog.pg_namespace WHERE nspname = %s;", pq.QuoteLiteral(s))
-		if !p.isRowExist(ctx, p.Database, query, user.Username, user.Password) {
+		exists, err := p.isRowExist(ctx, p.Database, query, user.Username, user.Password)
+		if err != nil {
+			return err
+		}
+		if !exists {
 			return fmt.Errorf("couldn't find schema %s in database %s", s, p.Database)
 		}
 	}
@@ -276,7 +364,11 @@ func (p Postgres) enableMonitoring(ctx context.Context, admin *DatabaseUser) err
 func (p Postgres) checkExtensions(ctx context.Context, user *DatabaseUser) error {
 	for _, ext := range p.Extensions {
 		query := fmt.Sprintf("SELECT 1 FROM pg_extension WHERE extname = %s;", pq.QuoteLiteral(ext))
-		if !p.isRowExist(ctx, p.Database, query, user.Username, user.Password) {
+		exists, err := p.isRowExist(ctx, p.Database, query, user.Username, user.Password)
+		if err != nil {
+			return err
+		}
+		if !exists {
 			return fmt.Errorf("couldn't find extension %s in database %s", ext, p.Database)
 		}
 	}
@@ -397,12 +489,16 @@ func (p Postgres) createDatabase(ctx context.Context, admin *DatabaseUser) error
 		create = fmt.Sprintf("CREATE DATABASE \"%s\";", p.Database)
 	}
 
-	if !p.isDbExist(ctx, admin) {
+	exists, err := p.isDbExist(ctx, admin)
+	if err != nil {
+		log.Error(err, "failed checking postgres database existence")
+		return err
+	}
+	if !exists {
 		err := p.executeExec(ctx, "postgres", create, admin)
 		if err != nil {
-			// 42P04 = duplicate_database. isDbExist can return a false negative when its
-			// existence-check query fails transiently (e.g. a flaky pgpool/connection timeout),
-			// so CREATE then races a DB that already exists. The DB existing IS the desired
+			// 42P04 = duplicate_database. another reconcile or process can create the
+			// database between the isDbExist check and this CREATE. The DB existing IS the desired
 			// state — treat duplicate_database as idempotent success instead of wedging the
 			// Database CR at status=false forever.
 			if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "42P04" {
@@ -421,7 +517,7 @@ func (p Postgres) createDatabase(ctx context.Context, admin *DatabaseUser) error
 		}
 	}
 
-	err := p.addExtensions(ctx, admin)
+	err = p.addExtensions(ctx, admin)
 	if err != nil {
 		return fmt.Errorf("can not add extension - %s", err)
 	}
@@ -539,7 +635,12 @@ func (p Postgres) deleteDatabase(ctx context.Context, admin *DatabaseUser) error
 		delete = fmt.Sprintf("%s WITH (FORCE)", delete)
 	}
 
-	if p.isDbExist(ctx, admin) {
+	exists, err := p.isDbExist(ctx, admin)
+	if err != nil {
+		log.Error(err, "failed checking postgres database existence")
+		return err
+	}
+	if exists {
 		err := p.executeExec(ctx, "postgres", revoke, admin)
 		if err != nil {
 			// 3D000 = invalid_catalog_name. The DB can be dropped by another
@@ -574,7 +675,12 @@ func (p Postgres) deleteDatabase(ctx context.Context, admin *DatabaseUser) error
 
 func (p Postgres) createOrUpdateUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	if !p.isUserExist(ctx, admin, user) {
+	exists, err := p.isUserExist(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking postgres user existence")
+		return err
+	}
+	if !exists {
 		if err := p.createUser(ctx, admin, user); err != nil {
 			log.Error(err, "failed creating postgres user")
 			return err
@@ -595,7 +701,12 @@ func (p Postgres) createOrUpdateUser(ctx context.Context, admin *DatabaseUser, u
 func (p Postgres) createUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	log := log.FromContext(ctx)
 
-	if p.isUserExist(ctx, admin, user) {
+	exists, err := p.isUserExist(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking postgres user existence")
+		return err
+	}
+	if exists {
 		log.Info("postgres user already exists, updating", "user", user.Username)
 		return p.updateUser(ctx, admin, user)
 	}
@@ -617,7 +728,12 @@ func (p Postgres) updateUser(ctx context.Context, admin *DatabaseUser, user *Dat
 	log := log.FromContext(ctx)
 	update := fmt.Sprintf("ALTER ROLE \"%s\" WITH ENCRYPTED PASSWORD '%s';", user.Username, user.Password)
 
-	if !p.isUserExist(ctx, admin, user) {
+	exists, err := p.isUserExist(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking postgres user existence")
+		return err
+	}
+	if !exists {
 		err := fmt.Errorf("user doesn't exist yet: %s", user.Username)
 		return err
 	} else {
@@ -661,20 +777,20 @@ func (p Postgres) setUserPermission(ctx context.Context, admin *DatabaseUser, us
 	switch user.AccessType {
 	case ACCESS_TYPE_MAINUSER:
 		grant := fmt.Sprintf("GRANT ALL PRIVILEGES ON DATABASE \"%s\" TO \"%s\";", p.Database, user.Username)
-		err := p.executeExec(ctx, "postgres", grant, admin)
+		err := p.exec(ctx, "postgres", grant, admin)
 		if err != nil {
 			log.Error(err, "failed granting all privileges to user", "query", grant)
 			return err
 		}
 		grantCreateToAdmin := fmt.Sprintf("GRANT CREATE ON DATABASE \"%s\" to \"%s\";", p.Database, admin.Username)
-		if err := p.executeExec(ctx, p.Database, grantCreateToAdmin, admin); err != nil {
+		if err := p.exec(ctx, p.Database, grantCreateToAdmin, admin); err != nil {
 			log.Error(err, "failed to grant usage access on database", "username", user.Username, "database", p.Database)
 			return err
 		}
 
 		for _, s := range schemas {
 			grantUserAccess := fmt.Sprintf("GRANT ALL ON SCHEMA \"%s\" TO \"%s\"", s, user.Username)
-			if err := p.executeExec(ctx, p.Database, grantUserAccess, admin); err != nil {
+			if err := p.grantOnSchema(ctx, admin, s, grantUserAccess); err != nil {
 				log.Error(err, "failed to grant usage access on schema", "username", user.Username, "schema", s)
 				return err
 			}
@@ -856,8 +972,17 @@ func (p Postgres) ensureUserSchema(ctx context.Context, admin *DatabaseUser, use
 }
 
 func (p Postgres) revokePermissions(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
-	if user.AccessType != ACCESS_TYPE_MAINUSER && p.isUserExist(ctx, admin, user) {
-		log := log.FromContext(ctx)
+	log := log.FromContext(ctx)
+	exists := false
+	if user.AccessType != ACCESS_TYPE_MAINUSER {
+		var err error
+		exists, err = p.userExists(ctx, admin, user)
+		if err != nil {
+			log.Error(err, "failed checking postgres user existence")
+			return err
+		}
+	}
+	if exists {
 		schemas := p.Schemas
 		if !p.DropPublicSchema {
 			schemas = append(schemas, "public")
@@ -866,14 +991,14 @@ func (p Postgres) revokePermissions(ctx context.Context, admin *DatabaseUser, us
 		// Remove all extra roles
 		for _, role := range user.ExtraPrivileges {
 			grantRole := fmt.Sprintf("REVOKE \"%s\" from \"%s\"", role, user.Username)
-			if err := p.executeExec(ctx, "postgres", grantRole, admin); err != nil {
+			if err := p.exec(ctx, "postgres", grantRole, admin); err != nil {
 				return err
 			}
 		}
 		if !user.GrantToAdmin && user.GrantToAdminOnDelete {
 			log.Info("Granting user to admin", "user", user.Username)
 			assignRoleToAdmin := fmt.Sprintf("GRANT \"%s\" TO \"%s\";", user.Username, admin.Username)
-			if err := p.executeExec(ctx, p.Database, assignRoleToAdmin, admin); err != nil {
+			if err := p.exec(ctx, p.Database, assignRoleToAdmin, admin); err != nil {
 				log.Error(err, "failed granting user to admin", "username", user.Username, "admin", admin.Username)
 			}
 		}
@@ -885,17 +1010,21 @@ func (p Postgres) revokePermissions(ctx context.Context, admin *DatabaseUser, us
 				schema,
 				user.Username,
 			)
-			if err := p.executeExec(ctx, p.Database, revokeDefaults, admin); err != nil {
+			if err := p.exec(ctx, p.Database, revokeDefaults, admin); err != nil {
 				log.Error(err, "failed removing default privileges from schema", "username", user.Username, "schema", schema)
 				return err
 			}
 			revokeAll := fmt.Sprintf("REVOKE ALL ON SCHEMA \"%s\" FROM \"%s\";", schema, user.Username)
-			if err := p.executeExec(ctx, p.Database, revokeAll, admin); err != nil {
+			if err := p.exec(ctx, p.Database, revokeAll, admin); err != nil {
 				log.Error(err, "failed revoking privileges from schema", "username", user.Username, "schema", schema)
 				return err
 			}
-			dropOwned := fmt.Sprintf("DROP OWNED BY \"%s\";", user.Username)
-			if err := p.executeExec(ctx, p.Database, dropOwned, admin); err != nil {
+			// CASCADE is intentionally absent. Permission revoke, including
+			// extra-grant removal on a live database, must refuse when other
+			// objects depend on this role. The delete path resolves that
+			// refusal in deleteUser.
+			dropOwned := postgresDropOwnedStatement(user.Username, false)
+			if err := p.exec(ctx, p.Database, dropOwned, admin); err != nil {
 				log.Error(err, "failed dropping owned", "username", user.Username)
 				return err
 			}
@@ -906,20 +1035,104 @@ func (p Postgres) revokePermissions(ctx context.Context, admin *DatabaseUser, us
 
 func (p Postgres) deleteUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	delete := fmt.Sprintf("DROP USER \"%s\";", user.Username)
-	if p.isUserExist(ctx, admin, user) {
-		err := p.executeExec(ctx, "postgres", delete, admin)
-		if err != nil {
-			// A non-pq error (e.g. context.DeadlineExceeded from the query
-			// timeout, or a connection error) must propagate, not panic on a
-			// blind type assertion. Mirror the safe pattern in deleteDatabase.
-			if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "2BP01" {
-				// 2BP01 dependent_objects_still_exist
-				log.Error(err, "dependent objects still exist")
-				return nil
-			}
-			return err
-		}
+	exists, err := p.userExists(ctx, admin, user)
+	if err != nil {
+		log.Error(err, "failed checking postgres user existence")
+		return err
 	}
-	return nil
+	if !exists {
+		return nil
+	}
+	dropUser := fmt.Sprintf("DROP USER \"%s\";", user.Username)
+	err = p.exec(ctx, "postgres", dropUser, admin)
+	if err == nil {
+		return nil
+	}
+	// A non-pq error (context deadline, connection failure) must propagate.
+	// 2BP01 means dependents that DROP OWNED BY without CASCADE refused are
+	// still blocking DROP USER. Drop those dependents, then retry once.
+	if !postgresDependentObjectsStillExist(err) {
+		return err
+	}
+	log.Error(err, "dependent objects still exist")
+	if err := p.exec(ctx, p.Database, postgresDropOwnedStatement(user.Username, true), admin); err != nil {
+		return err
+	}
+	return p.exec(ctx, "postgres", dropUser, admin)
+}
+
+// GetServerVersion implements [Database].
+func (p Postgres) GetServerVersion(ctx context.Context, user *DatabaseUser) (string, error) {
+	localCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	db, err := p.getDbConn(p.Database, user.Username, user.Password)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var version string
+	err = db.QueryRowContext(localCtx, "SHOW server_version;").Scan(&version)
+	if err != nil {
+		return "", err
+	}
+	return version, nil
+}
+
+// ListDatabases implements [Database].
+func (p Postgres) ListDatabases(ctx context.Context, user *DatabaseUser) ([]string, error) {
+	db, err := p.getDbConn(p.Database, user.Username, user.Password)
+	if err != nil {
+		return nil, err
+	}
+
+	defer db.Close()
+	rows, err := db.Query(`
+		SELECT datname
+		FROM pg_database
+		ORDER BY datname;
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var databases []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		databases = append(databases, name)
+	}
+
+	return databases, rows.Err()
+}
+
+// ListUsers implements [Database].
+func (p Postgres) ListUsers(ctx context.Context, user *DatabaseUser) ([]string, error) {
+	db, err := p.getDbConn(p.Database, user.Username, user.Password)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.Query(`
+		SELECT rolname
+		FROM pg_roles
+		ORDER BY rolname;
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var users []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		users = append(users, name)
+	}
+
+	return users, rows.Err()
 }

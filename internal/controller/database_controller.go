@@ -21,37 +21,36 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
-	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
 	kindav1beta1 "github.com/db-operator/db-operator/v2/api/v1beta1"
-	"github.com/db-operator/db-operator/v2/internal/controller/backup"
+	"github.com/db-operator/db-operator/v2/internal/controller/helpers"
 	commonhelper "github.com/db-operator/db-operator/v2/internal/helpers/common"
 	dbhelper "github.com/db-operator/db-operator/v2/internal/helpers/database"
 	kubehelper "github.com/db-operator/db-operator/v2/internal/helpers/kube"
-	proxyhelper "github.com/db-operator/db-operator/v2/internal/helpers/proxy"
 	"github.com/db-operator/db-operator/v2/internal/utils/templates"
 	"github.com/db-operator/db-operator/v2/pkg/config"
 	"github.com/db-operator/db-operator/v2/pkg/consts"
 	"github.com/db-operator/db-operator/v2/pkg/utils/database"
 	"github.com/db-operator/db-operator/v2/pkg/utils/kci"
-	"github.com/db-operator/db-operator/v2/pkg/utils/proxy"
 	secTemplates "github.com/db-operator/db-operator/v2/pkg/utils/templates"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	crdv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -69,16 +68,13 @@ type DatabaseReconciler struct {
 }
 
 var (
-	dbPhaseReconcile            = "Reconciling"
-	dbPhaseCreateOrUpdate       = "CreatingOrUpdating"
-	dbPhaseInstanceAccessSecret = "InstanceAccessSecretCreating"
-	dbPhaseProxy                = "ProxyCreating"
-	dbPhaseSecretsTemplating    = "SecretsTemplating"
-	dbPhaseConfigMap            = "InfoConfigMapCreating"
-	dbPhaseTemplating           = "Templating"
-	dbPhaseBackupJob            = "BackupJobCreating"
-	dbPhaseReady                = "Ready"
-	dbPhaseDelete               = "Deleting"
+	dbPhaseReconcile         = "Reconciling"
+	dbPhaseCreateOrUpdate    = "CreatingOrUpdating"
+	dbPhaseSecretsTemplating = "SecretsTemplating"
+	dbPhaseConfigMap         = "InfoConfigMapCreating"
+	dbPhaseTemplating        = "Templating"
+	dbPhaseReady             = "Ready"
+	dbPhaseDelete            = "Deleting"
 )
 
 //+kubebuilder:rbac:groups=kinda.rocks,resources=databases,verbs=get;list;watch;create;update;patch;delete
@@ -88,10 +84,10 @@ var (
 //+kubebuilder:rbac:groups="events.k8s.io",resources=events,verbs=create
 //+kubebuilder:rbac:groups="batch",resources=cronjob,verbs=create;update;get;watch
 
-func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, reconcileErr error) {
 	phase := dbPhaseReconcile
 	log := log.FromContext(ctx)
-	reconcilePeriod := r.Interval * time.Second
+	reconcilePeriod := r.Interval
 	reconcileResult := reconcile.Result{RequeueAfter: reconcilePeriod}
 
 	// Fetch the Database custom resource
@@ -110,12 +106,26 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	// Update object status always when function exit abnormally or through a panic.
 	defer func() {
-		if err := r.Status().Update(ctx, dbcr); err != nil {
+		if err := client.IgnoreNotFound(r.Status().Update(ctx, dbcr)); err != nil {
 			log.Error(err, "failed to update status")
+			reconcileErr = errors.Join(reconcileErr, err)
 		}
 	}()
 
 	promDBsStatus.WithLabelValues(dbcr.Namespace, dbcr.Spec.Instance, dbcr.Name).Set(boolToFloat64(dbcr.Status.Status))
+
+	instance := &kindav1.DbInstance{}
+	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
+		return reconcileResult, err
+	}
+
+	isNsAllowed, err := helpers.CheckNamespaceFilter(instance.Status.NamespaceFilters, dbcr.Namespace)
+	if err != nil {
+		return r.manageError(ctx, dbcr, err, dbPhaseReconcile)
+	} else if !isNsAllowed {
+		err = fmt.Errorf("namespace %s is not allowed on the instance", dbcr.Namespace)
+		return r.manageError(ctx, dbcr, err, dbPhaseReconcile)
+	}
 
 	// Init the kubehelper object
 	r.kubeHelper = kubehelper.NewKubeHelper(r.Client, r.Recorder, dbcr)
@@ -124,7 +134,7 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	 * --  indicated by the deletion timestamp being set.
 	 * ------------------------------------------------------------- */
 	if dbcr.IsDeleted() {
-		return r.handleDbDelete(ctx, dbcr)
+		return r.handleDbDelete(ctx, dbcr, instance)
 	}
 
 	/* ----------------------------------------------------------------
@@ -133,8 +143,9 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	 * --  is not set, because it means that database initialization
 	 * --  wasn't triggered.
 	 * ------------------------------------------------------------- */
+
 	if dbcr.Status.Engine != "" {
-		if err := r.healthCheck(ctx, dbcr); err != nil {
+		if err := r.healthCheck(ctx, dbcr, instance); err != nil {
 			log.Info("Healthcheck is failed")
 			dbcr.Status.Status = false
 		}
@@ -146,17 +157,17 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	 * ------------------------------------------------------------- */
 	mustReconile, err := r.isFullReconcile(ctx, dbcr)
 	if err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
+		return r.manageError(ctx, dbcr, err, phase)
 	}
 
-	return r.handleDbCreateOrUpdate(ctx, dbcr, mustReconile)
+	return r.handleDbCreateOrUpdate(ctx, dbcr, instance, mustReconile)
 }
 
-func (r *DatabaseReconciler) healthCheck(ctx context.Context, dbcr *kindav1beta1.Database) error {
+func (r *DatabaseReconciler) healthCheck(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) error {
 	log := log.FromContext(ctx)
 	if len(dbcr.Spec.ExistingUser) > 0 {
 		log.Info("An existing user is used, running health check as admin")
-		return r.healthCheckAdmin(ctx, dbcr)
+		return r.healthCheckAdmin(ctx, dbcr, instance)
 	}
 	// ClickHouse user accounts may be pinned to a HOST REGEXP / network ACL
 	// (e.g. PMM tenants restricted to a single pod hostname), so the operator
@@ -164,13 +175,13 @@ func (r *DatabaseReconciler) healthCheck(ctx context.Context, dbcr *kindav1beta1
 	// always fail and requeue, starving the work queue. Verify liveness through
 	// the unrestricted admin account instead.
 	if dbcr.Status.Engine == "clickhouse" {
-		return r.healthCheckAdmin(ctx, dbcr)
+		return r.healthCheckAdmin(ctx, dbcr, instance)
 	}
-	return r.healthCheckUser(ctx, dbcr)
+	return r.healthCheckUser(ctx, dbcr, instance)
 }
 
 // Move it to helpers and start testing it
-func (r *DatabaseReconciler) healthCheckUser(ctx context.Context, dbcr *kindav1beta1.Database) error {
+func (r *DatabaseReconciler) healthCheckUser(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) error {
 	var dbSecret *corev1.Secret
 	dbSecret, err := r.getDatabaseSecret(ctx, dbcr)
 	if err != nil {
@@ -180,11 +191,6 @@ func (r *DatabaseReconciler) healthCheckUser(ctx context.Context, dbcr *kindav1b
 	databaseCred, err := dbhelper.ParseDatabaseSecretData(dbcr, dbSecret.Data)
 	if err != nil {
 		// failed to parse database credential from secret
-		return err
-	}
-
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
 		return err
 	}
 
@@ -202,7 +208,7 @@ func (r *DatabaseReconciler) healthCheckUser(ctx context.Context, dbcr *kindav1b
 }
 
 // Move it to helpers and start testing it
-func (r *DatabaseReconciler) healthCheckAdmin(ctx context.Context, dbcr *kindav1beta1.Database) error {
+func (r *DatabaseReconciler) healthCheckAdmin(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) error {
 	var dbSecret *corev1.Secret
 	dbSecret, err := r.getDatabaseSecret(ctx, dbcr)
 	if err != nil {
@@ -221,29 +227,14 @@ func (r *DatabaseReconciler) healthCheckAdmin(ctx context.Context, dbcr *kindav1
 		return err
 	}
 
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-		return err
-	}
-
 	db, _, err := dbhelper.FetchDatabaseData(ctx, dbcr, databaseCred, instance)
 	if err != nil {
 		// failed to determine database type
 		return err
 	}
 
-	adminSecretResource, err := r.getAdminSecret(ctx, dbcr)
+	adminCred, err := r.getAdminSecret(ctx, dbcr)
 	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return err
-		}
-		return err
-	}
-
-	// found admin secret. parse it to connect database
-	adminCred, err := db.ParseAdminCredentials(ctx, adminSecretResource.Data)
-	if err != nil {
-		// failed to parse database admin secret
 		return err
 	}
 
@@ -314,7 +305,7 @@ func (r *DatabaseReconciler) isFullReconcile(ctx context.Context, dbcr *kindav1b
  * --  action to run. If mustReconcile is true, all the db queries
  * --  will be executed.
  * ------------------------------------------------------------------ */
-func (r *DatabaseReconciler) handleDbCreateOrUpdate(ctx context.Context, dbcr *kindav1beta1.Database, mustReconcile bool) (reconcile.Result, error) {
+func (r *DatabaseReconciler) handleDbCreateOrUpdate(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance, mustReconcile bool) (reconcile.Result, error) {
 	log := log.FromContext(ctx)
 	var err error
 
@@ -332,15 +323,15 @@ func (r *DatabaseReconciler) handleDbCreateOrUpdate(ctx context.Context, dbcr *k
 	dbSecret, err = r.getDatabaseSecret(ctx, dbcr)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
-			if err := r.setEngine(ctx, dbcr); err != nil {
-				return r.manageError(ctx, dbcr, err, true, phase)
+			if err := r.setEngine(ctx, dbcr, instance); err != nil {
+				return r.manageError(ctx, dbcr, err, phase)
 			}
 			dbSecret, err = r.createSecret(ctx, dbcr)
 			if err != nil {
-				return r.manageError(ctx, dbcr, err, false, phase)
+				return r.manageError(ctx, dbcr, err, phase)
 			}
 		} else {
-			return r.manageError(ctx, dbcr, err, false, phase)
+			return r.manageError(ctx, dbcr, err, phase)
 		}
 	}
 
@@ -350,7 +341,7 @@ func (r *DatabaseReconciler) handleDbCreateOrUpdate(ctx context.Context, dbcr *k
 	// POSTGRES_* templates), the operator must converge them back from the
 	// canonical aliases or generated values before downstream parsing.
 	if err := r.ensureDatabaseSecretNativeKeys(ctx, dbcr, dbSecret); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
+		return r.manageError(ctx, dbcr, err, phase)
 	}
 
 	// Apply extra metadata from the Database credentials spec to the
@@ -378,55 +369,38 @@ func (r *DatabaseReconciler) handleDbCreateOrUpdate(ctx context.Context, dbcr *k
 	}
 
 	if err := r.kubeHelper.ModifyObject(ctx, dbSecret); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
+		return r.manageError(ctx, dbcr, err, phase)
 	}
 
 	// Create
 	if mustReconcile {
-		if err := r.setEngine(ctx, dbcr); err != nil {
-			return r.manageError(ctx, dbcr, err, false, phase)
+		if err := r.setEngine(ctx, dbcr, instance); err != nil {
+			return r.manageError(ctx, dbcr, err, phase)
 		}
 
-		if err := r.createDatabase(ctx, dbcr, dbSecret); err != nil {
+		if err := r.createDatabase(ctx, dbcr, dbSecret, instance); err != nil {
 			// when database creation failed, don't requeue request. to prevent exceeding api limit (ex: against google api)
-			return r.manageError(ctx, dbcr, err, false, phase)
+			return r.manageError(ctx, dbcr, err, phase)
 		}
-	}
-
-	phase = dbPhaseInstanceAccessSecret
-	if err := r.handleInstanceAccessSecret(ctx, dbcr); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
-	}
-	log.Info("instance access secret created")
-
-	phase = dbPhaseProxy
-	err = r.handleProxy(ctx, dbcr)
-	if err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
 	}
 
 	phase = dbPhaseSecretsTemplating
-	if err = r.createTemplatedSecrets(ctx, dbcr); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
+	if err = r.createTemplatedSecrets(ctx, dbcr, instance); err != nil {
+		return r.manageError(ctx, dbcr, err, phase)
 	}
 	phase = dbPhaseConfigMap
-	if err = r.handleInfoConfigMap(ctx, dbcr); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
+	if err = r.handleInfoConfigMap(ctx, dbcr, instance); err != nil {
+		return r.manageError(ctx, dbcr, err, phase)
 	}
 	phase = dbPhaseTemplating
 
 	// A temporary check that exists to avoid creating templates if secretsTemplates are used.
 	// todo: It should be removed when secretsTemlates are gone
 
-	if len(dbcr.Spec.SecretsTemplates) == 0 {
-		if err := r.handleTemplatedCredentials(ctx, dbcr); err != nil {
-			return r.manageError(ctx, dbcr, err, false, phase)
+	if len(dbcr.Spec.SecretsTemplates) == 0 { //nolint:staticcheck // SA1019: Required for v1beta1 secretsTemplates compatibility; remove when that field is removed.
+		if err := r.handleTemplatedCredentials(ctx, dbcr, instance); err != nil {
+			return r.manageError(ctx, dbcr, err, phase)
 		}
-	}
-	phase = dbPhaseBackupJob
-	err = r.handleBackupJob(ctx, dbcr)
-	if err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
 	}
 
 	dbcr.Status.Status = true
@@ -435,13 +409,13 @@ func (r *DatabaseReconciler) handleDbCreateOrUpdate(ctx context.Context, dbcr *k
 	err = r.Status().Update(ctx, dbcr)
 	if err != nil {
 		log.Error(err, "error status subresource updating")
-		return r.manageError(ctx, dbcr, err, true, phase)
+		return r.manageError(ctx, dbcr, err, phase)
 	}
 
 	return reconcileResult, nil
 }
 
-func (r *DatabaseReconciler) handleDbDelete(ctx context.Context, dbcr *kindav1beta1.Database) (reconcile.Result, error) {
+func (r *DatabaseReconciler) handleDbDelete(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) (reconcile.Result, error) {
 	log := log.FromContext(ctx)
 	phase := dbPhaseDelete
 	reconcilePeriod := r.Interval * time.Second
@@ -450,52 +424,43 @@ func (r *DatabaseReconciler) handleDbDelete(ctx context.Context, dbcr *kindav1be
 	// Run finalization logic for database. If the
 	// finalization logic fails, don't remove the finalizer so
 	// that we can retry during the next reconciliation.
-	if commonhelper.SliceContainsSubString(dbcr.Finalizers, "dbuser.") {
-		err := errors.New("database can't be removed, while there are DbUser referencing it")
-		return r.manageError(ctx, dbcr, err, true, phase)
+	referenced, err := r.releaseOrphanDbUserFinalizers(ctx, dbcr)
+	if err != nil {
+		return r.manageError(ctx, dbcr, err, phase)
+	}
+	if referenced {
+		return r.manageError(ctx, dbcr, errors.New("database can't be removed, while there are DbUser referencing it"), phase)
 	}
 
 	if commonhelper.ContainsString(dbcr.Finalizers, "db."+dbcr.Name) {
-		err := r.deleteDatabase(ctx, dbcr)
+		err := r.deleteDatabase(ctx, dbcr, instance)
 		if err != nil {
 			log.Error(err, "failed deleting database")
 			// when database deletion failed, don't requeue request. to prevent exceeding api limit (ex: against google api)
-			return r.manageError(ctx, dbcr, err, false, phase)
+			return r.manageError(ctx, dbcr, err, phase)
 		}
 	}
 	// A temporary check that exists to avoid creating templates if secretsTemplates are used.
 	// todo: It should be removed when secretsTemlates are gone
-	if len(dbcr.Spec.SecretsTemplates) == 0 {
-		if err := r.handleTemplatedCredentials(ctx, dbcr); err != nil {
-			return r.manageError(ctx, dbcr, err, false, phase)
+	if len(dbcr.Spec.SecretsTemplates) == 0 { //nolint:staticcheck // SA1019: Required for v1beta1 secretsTemplates compatibility; remove when that field is removed.
+		if err := r.handleTemplatedCredentials(ctx, dbcr, instance); err != nil {
+			return r.manageError(ctx, dbcr, err, phase)
 		}
 	}
 
-	if err := r.handleInstanceAccessSecret(ctx, dbcr); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
-	}
-
-	if err := r.handleProxy(ctx, dbcr); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
-	}
-
-	if err := r.handleInfoConfigMap(ctx, dbcr); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
-	}
-
-	if err := r.handleBackupJob(ctx, dbcr); err != nil {
-		return r.manageError(ctx, dbcr, err, true, phase)
+	if err := r.handleInfoConfigMap(ctx, dbcr, instance); err != nil {
+		return r.manageError(ctx, dbcr, err, phase)
 	}
 
 	dbSecret, err := r.getDatabaseSecret(ctx, dbcr)
 
 	if err != nil {
 		if !k8serrors.IsNotFound(err) {
-			return r.manageError(ctx, dbcr, err, true, phase)
+			return r.manageError(ctx, dbcr, err, phase)
 		}
 	} else {
 		if err := r.kubeHelper.ModifyObject(ctx, dbSecret); err != nil {
-			return r.manageError(ctx, dbcr, err, true, phase)
+			return r.manageError(ctx, dbcr, err, phase)
 		}
 	}
 
@@ -507,11 +472,41 @@ func (r *DatabaseReconciler) handleDbDelete(ctx context.Context, dbcr *kindav1be
 		kci.RemoveFinalizer(&dbcr.ObjectMeta, "db."+dbcr.Name)
 		if err := r.Update(ctx, dbcr); err != nil {
 			log.Error(err, "error resource updating")
-			return r.manageError(ctx, dbcr, err, true, phase)
+			return r.manageError(ctx, dbcr, err, phase)
 		}
 	}
 
 	return reconcileResult, nil
+}
+
+// releaseOrphanDbUserFinalizers removes every dbuser.<name> finalizer whose
+// DbUser no longer exists, since no DbUser reconcile will ever remove it, and
+// reports whether a finalizer of an existing DbUser still holds the Database.
+func (r *DatabaseReconciler) releaseOrphanDbUserFinalizers(ctx context.Context, dbcr *kindav1beta1.Database) (bool, error) {
+	referenced := false
+	released := false
+	for _, finalizer := range slices.Clone(dbcr.Finalizers) {
+		name, ok := strings.CutPrefix(finalizer, "dbuser.")
+		if !ok {
+			continue
+		}
+		err := r.Get(ctx, types.NamespacedName{Namespace: dbcr.Namespace, Name: name}, &kindav1beta1.DbUser{})
+		switch {
+		case err == nil:
+			referenced = true
+		case k8serrors.IsNotFound(err):
+			kci.RemoveFinalizer(&dbcr.ObjectMeta, finalizer)
+			released = true
+		default:
+			return false, err
+		}
+	}
+	if released {
+		if err := r.Update(ctx, dbcr); err != nil {
+			return false, err
+		}
+	}
+	return referenced, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -574,29 +569,17 @@ func (r *DatabaseReconciler) findDatabaseForSecret(ctx context.Context, secret c
 	return []reconcile.Request{request}
 }
 
-func (r *DatabaseReconciler) setEngine(ctx context.Context, dbcr *kindav1beta1.Database) error {
-	log := log.FromContext(ctx)
+func (r *DatabaseReconciler) setEngine(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) error {
 	if len(dbcr.Spec.Instance) == 0 {
 		return errors.New("instance name not defined")
 	}
 
 	if len(dbcr.Status.Engine) == 0 {
-		instance := &kindav1beta1.DbInstance{}
-		key := types.NamespacedName{
-			Namespace: "",
-			Name:      dbcr.Spec.Instance,
-		}
-		err := r.Get(ctx, key, instance)
-		if err != nil {
-			log.Error(err, "couldn't get instance")
-			return err
-		}
-
-		if !instance.Status.Status {
+		if !instance.Status.Ready {
 			return errors.New("instance status not true")
 		}
 
-		dbcr.Status.Engine = instance.Spec.Engine
+		dbcr.Status.Engine = instance.Status.Engine
 		if err := r.Status().Update(ctx, dbcr); err != nil {
 			return err
 		}
@@ -607,15 +590,11 @@ func (r *DatabaseReconciler) setEngine(ctx context.Context, dbcr *kindav1beta1.D
 }
 
 // createDatabase secret, actual database using admin secret
-func (r *DatabaseReconciler) createDatabase(ctx context.Context, dbcr *kindav1beta1.Database, dbSecret *corev1.Secret) error {
+func (r *DatabaseReconciler) createDatabase(ctx context.Context, dbcr *kindav1beta1.Database, dbSecret *corev1.Secret, instance *kindav1.DbInstance) error {
 	log := log.FromContext(ctx)
 	databaseCred, err := dbhelper.ParseDatabaseSecretData(dbcr, dbSecret.Data)
 	if err != nil {
 		// failed to parse database credential from secret
-		return err
-	}
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
 		return err
 	}
 
@@ -626,19 +605,8 @@ func (r *DatabaseReconciler) createDatabase(ctx context.Context, dbcr *kindav1be
 	}
 	dbuser.AccessType = database.ACCESS_TYPE_MAINUSER
 
-	adminSecretResource, err := r.getAdminSecret(ctx, dbcr)
+	adminCred, err := r.getAdminSecret(ctx, dbcr)
 	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			log.Error(err, "can not find admin secret")
-			return err
-		}
-		return err
-	}
-
-	// found admin secret. parse it to connect database
-	adminCred, err := db.ParseAdminCredentials(ctx, adminSecretResource.Data)
-	if err != nil {
-		// failed to parse database admin secret
 		return err
 	}
 
@@ -655,29 +623,17 @@ func (r *DatabaseReconciler) createDatabase(ctx context.Context, dbcr *kindav1be
 			return err
 		}
 	}
-	if len(dbcr.Status.ExtraGrants) > 0 && !instance.Spec.AllowExtraGrants {
-		err := errors.New("extra grants are not allowed on the instance")
-		return err
-	}
-	if instance.Spec.AllowExtraGrants {
-		for _, existingExtraGrant := range dbcr.Status.ExtraGrants {
-			if !existingExtraGrant.IsExtraGrant(dbcr.Spec.ExtraGrants) {
-				log.Info("Removing an extra grant from the db", "username", existingExtraGrant.User, "accessType", existingExtraGrant.AccessType)
-				// Creating a dbuser instance without a password,
-				// only to use it for revoking permissions
-				userGrant := &database.DatabaseUser{
-					Username:             existingExtraGrant.User,
-					AccessType:           existingExtraGrant.AccessType,
-					GrantToAdmin:         dbuser.GrantToAdmin,
-					GrantToAdminOnDelete: dbuser.GrantToAdminOnDelete,
-				}
-				if err := database.RevokePermissions(ctx, db, userGrant, adminCred); err != nil {
-					return err
-				}
-			}
-		}
 
-		for _, extraGrant := range dbcr.Spec.ExtraGrants {
+	for _, grantRules := range instance.Status.GrantRules {
+		isRuleApplied, err := helpers.CheckGrantRules(grantRules, dbcr.Namespace)
+		if err != nil {
+			return err
+		}
+		if isRuleApplied {
+			extraGrant := &kindav1beta1.ExtraGrant{
+				User:       grantRules.Role,
+				AccessType: grantRules.AccessLevel,
+			}
 			if !extraGrant.IsExtraGrant(dbcr.Status.ExtraGrants) {
 				log.Info("Adding an extra grant to the db", "username", extraGrant.User, "accessType", extraGrant.AccessType)
 				// Creating a dbuser instance without a password,
@@ -691,12 +647,11 @@ func (r *DatabaseReconciler) createDatabase(ctx context.Context, dbcr *kindav1be
 				if err := database.SetPermissions(ctx, db, userGrant, adminCred); err != nil {
 					return err
 				}
-
+				dbcr.Status.ExtraGrants = append(dbcr.Status.ExtraGrants, extraGrant)
 			}
 		}
 	}
 
-	dbcr.Status.ExtraGrants = dbcr.Spec.ExtraGrants
 	if err := r.Status().Update(ctx, dbcr); err != nil {
 		return err
 	}
@@ -717,7 +672,7 @@ func (r *DatabaseReconciler) createDatabase(ctx context.Context, dbcr *kindav1be
 	return nil
 }
 
-func (r *DatabaseReconciler) deleteDatabase(ctx context.Context, dbcr *kindav1beta1.Database) error {
+func (r *DatabaseReconciler) deleteDatabase(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) error {
 	log := log.FromContext(ctx)
 	if dbcr.Spec.DeletionProtected {
 		log.Info("database is deletion protected, it will not be deleted in backends")
@@ -729,11 +684,6 @@ func (r *DatabaseReconciler) deleteDatabase(ctx context.Context, dbcr *kindav1be
 		Username: dbcr.Status.UserName,
 	}
 
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-		return err
-	}
-
 	db, dbuser, err := dbhelper.FetchDatabaseData(ctx, dbcr, databaseCred, instance)
 	if err != nil {
 		// failed to determine database type
@@ -741,15 +691,9 @@ func (r *DatabaseReconciler) deleteDatabase(ctx context.Context, dbcr *kindav1be
 	}
 	dbuser.AccessType = database.ACCESS_TYPE_MAINUSER
 
-	adminSecretResource, err := r.getAdminSecret(ctx, dbcr)
+	adminCred, err := r.getAdminSecret(ctx, dbcr)
 	if err != nil {
 		// failed to get admin secret
-		return err
-	}
-	// found admin secret. parse it to connect database
-	adminCred, err := db.ParseAdminCredentials(ctx, adminSecretResource.Data)
-	if err != nil {
-		// failed to parse database admin secret
 		return err
 	}
 
@@ -768,132 +712,10 @@ func (r *DatabaseReconciler) deleteDatabase(ctx context.Context, dbcr *kindav1be
 	return nil
 }
 
-func (r *DatabaseReconciler) handleInstanceAccessSecret(ctx context.Context, dbcr *kindav1beta1.Database) error {
-	log := log.FromContext(ctx)
-	var err error
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-		return err
-	}
-
-	if backend, _ := instance.GetBackendType(); backend != "google" {
-		log.V(2).Info("doesn't need instance access secret skipping...")
-		return nil
-	}
-
-	var data []byte
-
-	credFile := "credentials.json"
-
-	if instance.Spec.Google.ClientSecret.Name != "" {
-		key := instance.Spec.Google.ClientSecret.ToKubernetesType()
-		secret := &corev1.Secret{}
-		err := r.Get(ctx, key, secret)
-		if err != nil {
-			log.Error(err, "can not get instance access secret")
-			return err
-		}
-		data = secret.Data[credFile]
-	} else {
-		data, err = os.ReadFile(os.Getenv("GCSQL_CLIENT_CREDENTIALS"))
-		if err != nil {
-			return err
-		}
-	}
-	secretData := make(map[string][]byte)
-	secretData[credFile] = data
-
-	newName := dbcr.InstanceAccessSecretName()
-	newSecret := kci.SecretBuilder(newName, dbcr.GetNamespace(), secretData)
-	if err := r.kubeHelper.ModifyObject(ctx, newSecret); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (r *DatabaseReconciler) handleProxy(ctx context.Context, dbcr *kindav1beta1.Database) error {
-	log := log.FromContext(ctx)
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-		return err
-	}
-
-	backend, _ := instance.GetBackendType()
-	if backend == "generic" {
-		log.Info("proxy creation is not yet implemented skipping...")
-		return nil
-	}
-
-	proxyInterface, err := proxyhelper.DetermineProxyTypeForDB(ctx, r.Conf, dbcr, instance)
-	if err != nil {
-		return err
-	}
-
-	// create proxy configmap
-	cm, err := proxy.BuildConfigmap(ctx, proxyInterface)
-	if err != nil {
-		return err
-	}
-	if cm != nil {
-		if err := r.kubeHelper.ModifyObject(ctx, cm); err != nil {
-			return err
-		}
-	}
-
-	// create proxy deployment
-	deploy, err := proxy.BuildDeployment(ctx, proxyInterface)
-	if err != nil {
-		return err
-	}
-	if err := r.kubeHelper.ModifyObject(ctx, deploy); err != nil {
-		return err
-	}
-
-	// create proxy service
-	svc, err := proxy.BuildService(ctx, proxyInterface)
-	if err != nil {
-		return err
-	}
-	if err := r.kubeHelper.ModifyObject(ctx, svc); err != nil {
-		return err
-	}
-
-	crdList := crdv1.CustomResourceDefinitionList{}
-	err = r.List(ctx, &crdList)
-	if err != nil {
-		return err
-	}
-
-	isMonitoringEnabled := instance.IsMonitoringEnabled()
-	if isMonitoringEnabled && commonhelper.InCrdList(crdList, "servicemonitors.monitoring.coreos.com") {
-		// create proxy PromServiceMonitor
-		promSvcMon, err := proxy.BuildServiceMonitor(ctx, proxyInterface)
-		if err != nil {
-			return err
-		}
-		if err := r.kubeHelper.ModifyObject(ctx, promSvcMon); err != nil {
-			return err
-		}
-
-	}
-
-	dbcr.Status.ProxyStatus.ServiceName = svc.Name
-	for _, svcPort := range svc.Spec.Ports {
-		if svcPort.Name == dbcr.Status.Engine {
-			dbcr.Status.ProxyStatus.SQLPort = svcPort.Port
-		}
-	}
-	dbcr.Status.ProxyStatus.Status = true
-
-	log.Info("proxy is created")
-	return nil
-}
-
 // If database has a deletion timestamp, this function will remove all the templated fields from
 // secrets and configmaps, so it's a generic function that can be used for both:
 // creating and removing
-func (r *DatabaseReconciler) handleTemplatedCredentials(ctx context.Context, dbcr *kindav1beta1.Database) error {
+func (r *DatabaseReconciler) handleTemplatedCredentials(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) error {
 	// During deletion this function only strips templated entries from the owned
 	// Secret/ConfigMap. If a source dependency (the database Secret/ConfigMap or the
 	// DbInstance) was already pruned, there is nothing left to clean up — treat the
@@ -921,15 +743,6 @@ func (r *DatabaseReconciler) handleTemplatedCredentials(ctx context.Context, dbc
 
 	creds, err := dbhelper.ParseDatabaseSecretData(dbcr, databaseSecret.Data)
 	if err != nil {
-		return err
-	}
-
-	// We don't need dbuser here, because if it's not nil, templates will be built for the dbuser, not the database
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-		if deletedAndGone(err) {
-			return nil
-		}
 		return err
 	}
 
@@ -966,8 +779,8 @@ func (r *DatabaseReconciler) handleTemplatedCredentials(ctx context.Context, dbc
 	return nil
 }
 
-func (r *DatabaseReconciler) createTemplatedSecrets(ctx context.Context, dbcr *kindav1beta1.Database) error {
-	if len(dbcr.Spec.SecretsTemplates) > 0 {
+func (r *DatabaseReconciler) createTemplatedSecrets(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) error {
+	if len(dbcr.Spec.SecretsTemplates) > 0 { //nolint:staticcheck // SA1019: Required for v1beta1 secretsTemplates compatibility; remove when that field is removed.
 		r.Recorder.Eventf(
 			dbcr, nil, corev1.EventTypeWarning, "Deprecation", "Secrets Templates",
 			"secretsTemplates are deprecated and will be removed in the next API version. Please consider using templates",
@@ -985,10 +798,6 @@ func (r *DatabaseReconciler) createTemplatedSecrets(ctx context.Context, dbcr *k
 
 		databaseCred, err := secTemplates.ParseTemplatedSecretsData(ctx, dbcr, cred, databaseSecret.Data)
 		if err != nil {
-			return err
-		}
-		instance := &kindav1beta1.DbInstance{}
-		if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
 			return err
 		}
 
@@ -1019,19 +828,12 @@ func (r *DatabaseReconciler) createTemplatedSecrets(ctx context.Context, dbcr *k
 	return nil
 }
 
-func (r *DatabaseReconciler) handleInfoConfigMap(ctx context.Context, dbcr *kindav1beta1.Database) error {
+func (r *DatabaseReconciler) handleInfoConfigMap(ctx context.Context, dbcr *kindav1beta1.Database, instance *kindav1.DbInstance) error {
 	log := log.FromContext(ctx)
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-		return err
-	}
 
-	info := instance.Status.DeepCopy().Info
-	proxyStatus := dbcr.Status.ProxyStatus
-
-	if proxyStatus.Status {
-		info["DB_HOST"] = proxyStatus.ServiceName
-		info["DB_PORT"] = strconv.FormatInt(int64(proxyStatus.SQLPort), 10)
+	info := map[string]string{
+		"DB_CONN": instance.Status.MainEndpoint.Host,
+		"DB_PORT": strconv.FormatInt(int64(instance.Status.MainEndpoint.Port), 10),
 	}
 
 	sslMode, err := dbhelper.GetSSLMode(dbcr, instance)
@@ -1046,32 +848,6 @@ func (r *DatabaseReconciler) handleInfoConfigMap(ctx context.Context, dbcr *kind
 	}
 
 	log.Info("database info configmap created")
-	return nil
-}
-
-func (r *DatabaseReconciler) handleBackupJob(ctx context.Context, dbcr *kindav1beta1.Database) error {
-	if !dbcr.Spec.Backup.Enable {
-		// if not enabled, skip
-		return nil
-	}
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-		return err
-	}
-
-	cronjob, err := backup.GCSBackupCron(r.Conf, dbcr, instance)
-	if err != nil {
-		return err
-	}
-
-	err = controllerutil.SetControllerReference(dbcr, cronjob, r.Scheme)
-	if err != nil {
-		return err
-	}
-
-	if err := r.kubeHelper.ModifyObject(ctx, cronjob); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -1103,23 +879,29 @@ func (r *DatabaseReconciler) getDatabaseConfigMap(ctx context.Context, dbcr *kin
 	return configMap, nil
 }
 
-func (r *DatabaseReconciler) getAdminSecret(ctx context.Context, dbcr *kindav1beta1.Database) (*corev1.Secret, error) {
-	instance := &kindav1beta1.DbInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
+func (r *DatabaseReconciler) getAdminSecret(ctx context.Context, dbcr *kindav1beta1.Database) (*database.DatabaseUser, error) {
+	dbin := &kindav1.DbInstance{}
+	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, dbin); err != nil {
 		return nil, err
 	}
 
-	// get database admin credentials
-	secret := &corev1.Secret{}
-
-	if err := r.Get(ctx, instance.Spec.AdminUserSecret.ToKubernetesType(), secret); err != nil {
+	username, err := helpers.GetValueFromSource(ctx, r.Client, dbin.Spec.Auth.Username)
+	if err != nil {
 		return nil, err
 	}
+	password, err := helpers.GetValueFromSource(ctx, r.Client, dbin.Spec.Auth.Password)
+	if err != nil {
+		return nil, err
+	}
+	dbuser := &database.DatabaseUser{
+		Username: username,
+		Password: password,
+	}
 
-	return secret, nil
+	return dbuser, nil
 }
 
-func (r *DatabaseReconciler) manageError(ctx context.Context, dbcr *kindav1beta1.Database, issue error, requeue bool, phase string) (reconcile.Result, error) {
+func (r *DatabaseReconciler) manageError(ctx context.Context, dbcr *kindav1beta1.Database, issue error, phase string) (reconcile.Result, error) {
 	dbcr.Status.Status = false
 	log := log.FromContext(ctx)
 	log.Error(issue, "an error occurred during the reconciliation")
@@ -1128,19 +910,11 @@ func (r *DatabaseReconciler) manageError(ctx context.Context, dbcr *kindav1beta1
 	retryInterval := 60 * time.Second
 
 	r.Recorder.Eventf(dbcr, nil, corev1.EventTypeWarning, "Reconcile error", "Can't reconcile", issue.Error())
-	err := r.Status().Update(ctx, dbcr)
-	if err != nil {
-		log.Error(err, "unable to update status")
-		return reconcile.Result{
-			RequeueAfter: retryInterval,
-			Requeue:      requeue,
-		}, nil
-	}
+	// the status is written once, by the deferred update in Reconcile
 
 	// TODO: implementing reschedule calculation based on last updated time
 	return reconcile.Result{
 		RequeueAfter: retryInterval,
-		Requeue:      requeue,
 	}, nil
 }
 
@@ -1164,6 +938,17 @@ func isTemplatedValue(v []byte) bool {
 	return bytes.Contains(v, []byte("{{")) || bytes.Contains(v, []byte("}}"))
 }
 
+// nativeDatabaseName resolves the database identifier for the engine-native
+// DB key: the name already recorded in status (the database that exists),
+// else the spec override or default normalized as at secret creation. It is
+// never empty.
+func nativeDatabaseName(dbcr *kindav1beta1.Database) []byte {
+	if len(dbcr.Status.DatabaseName) > 0 {
+		return []byte(dbcr.Status.DatabaseName)
+	}
+	return []byte(dbhelper.DatabaseName(dbcr.ObjectMeta, dbcr.Status.Engine, dbcr.Spec.DatabaseName))
+}
+
 // ensureDatabaseSecretNativeKeys converges the engine-native secret keys that
 // the db-operator itself consumes (POSTGRES_*, DB/USER/PASSWORD, CLICKHOUSE_*).
 // This is required when an existing secret lost those keys, for example after a
@@ -1185,8 +970,8 @@ func (r *DatabaseReconciler) ensureDatabaseSecretNativeKeys(ctx context.Context,
 
 	switch engine {
 	case consts.ENGINE_POSTGRES:
-		if _, ok := secret.Data[consts.POSTGRES_DB]; !ok {
-			secret.Data[consts.POSTGRES_DB] = []byte(dbcr.Spec.DatabaseName)
+		if len(secret.Data[consts.POSTGRES_DB]) == 0 {
+			secret.Data[consts.POSTGRES_DB] = nativeDatabaseName(dbcr)
 		}
 		if _, ok := secret.Data[consts.POSTGRES_USER]; !ok {
 			if user, ok := secret.Data["username"]; ok && len(user) > 0 && !isTemplatedValue(user) {
@@ -1207,8 +992,8 @@ func (r *DatabaseReconciler) ensureDatabaseSecretNativeKeys(ctx context.Context,
 			}
 		}
 	case consts.ENGINE_MYSQL:
-		if _, ok := secret.Data[consts.MYSQL_DB]; !ok {
-			secret.Data[consts.MYSQL_DB] = []byte(dbcr.Spec.DatabaseName)
+		if len(secret.Data[consts.MYSQL_DB]) == 0 {
+			secret.Data[consts.MYSQL_DB] = nativeDatabaseName(dbcr)
 		}
 		if _, ok := secret.Data[consts.MYSQL_USER]; !ok {
 			if user, ok := secret.Data["username"]; ok && len(user) > 0 && !isTemplatedValue(user) {
@@ -1229,8 +1014,8 @@ func (r *DatabaseReconciler) ensureDatabaseSecretNativeKeys(ctx context.Context,
 			}
 		}
 	case consts.ENGINE_CLICKHOUSE:
-		if _, ok := secret.Data[consts.CLICKHOUSE_DB]; !ok {
-			secret.Data[consts.CLICKHOUSE_DB] = []byte(dbcr.Spec.DatabaseName)
+		if len(secret.Data[consts.CLICKHOUSE_DB]) == 0 {
+			secret.Data[consts.CLICKHOUSE_DB] = nativeDatabaseName(dbcr)
 		}
 		if _, ok := secret.Data[consts.CLICKHOUSE_USER]; !ok {
 			if user, ok := secret.Data["username"]; ok && len(user) > 0 && !isTemplatedValue(user) {

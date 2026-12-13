@@ -1,22 +1,20 @@
-/*
- * Copyright 2023 DB-Operator Authors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// Copyright 2023 DB-Operator Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
+// Package consts is used to store constats that are using across the project
+// and might be also used by third party projects, so they are not in the internal package
 package consts
-
-// This package exists to avoid cycle import. Put here consts that are used across packages
 
 // Database Related Consts
 const (
@@ -47,8 +45,7 @@ const (
 
 // Kubernetes Annotations
 const (
-	TEMPLATE_ANNOTATION_KEY = "kinda.rocks/db-operator-templated-keys"
-	SECRET_FORCE_RECONCILE  = "kinda.rocks/secret-force-reconcile"
+	SECRET_FORCE_RECONCILE = "kinda.rocks/secret-force-reconcile"
 	// When set to "true" db-operator will run full reconciliation,
 	// even if it wasn't required, after a full reconcile cycle,
 	// the annotation is removed from the database
@@ -72,6 +69,7 @@ const (
 	// Delete a postgres database with present connections,
 	// might be useful when pgbouncer is used
 	POSTGRES_FORCE_DELETE_DB = "kinda.rocks/postgres-force-delete-db"
+	CLICKHOUSE_CLUSTER       = "kinda.rocks/clickhouse-cluster"
 )
 
 // Kubernetes Labels

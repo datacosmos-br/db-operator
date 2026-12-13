@@ -1,0 +1,62 @@
+# Copyright 2026 Datacosmos
+# SPDX-License-Identifier: Apache-2.0
+name: DB Operator CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-operator-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Set up Helmfile
+        uses: helmfile/helmfile-action@62818df621e4726e3da06c567b40c55138e93281 # v2.4.9
+        with:
+          helmfile-version: v1.9.0
+          helm-version: v4.3.3
+          helm-plugins: ""
+          helmfile-args: --version
+      - name: Render Helmfile state and local charts
+        working-directory: helmfile
+        run: |
+          for environment in default postgres postgres_ssl mariadb mariadb_ssl clickhouse clickhouse_altinity; do
+            helmfile --environment "$environment" build > "$RUNNER_TEMP/helmfile-$environment.yaml"
+          done
+          POSTGRES_SIMULATE_AZ=true helmfile --environment postgres build > "$RUNNER_TEMP/helmfile-postgres-az.yaml"
+          POSTGRES_SIMULATE_AWS=true helmfile --environment postgres build > "$RUNNER_TEMP/helmfile-postgres-aws.yaml"
+          helmfile --environment default --state-values-set e2e=true,monitoring.installed=true,minio.installed=true,databases.postgres.installed=true build > "$RUNNER_TEMP/helmfile-e2e.yaml"
+          for chart in charts/*; do
+            helm template validation "$chart" > "$RUNNER_TEMP/helm-$(basename "$chart").yaml"
+          done
+      - name: Set up Task
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
+        with:
+          version: "3.55.0"
+      - name: Validate test task commands
+        run: task --dry kind:delete kind:load-image test:clickhouse-altinity
+      - name: Verify the module graph
+        run: go mod verify
+      - name: Build the operator
+        run: CGO_ENABLED=0 go build -mod=readonly -tags build -o "$RUNNER_TEMP/db-operator" cmd/main.go
+      - name: Vet
+        run: go vet -mod=readonly ./...
+      - name: Run the unit suite
+        run: go test -mod=readonly -count=1 -tags tests -run TestUnit ./...

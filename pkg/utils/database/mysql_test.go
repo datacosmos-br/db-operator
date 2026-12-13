@@ -94,7 +94,7 @@ func TestMysqlCreateOrUpdateUser(t *testing.T) {
 	err = m.createOrUpdateUser(context.TODO(), admin, dbu)
 	assert.NoError(t, err)
 
-	assert.Equal(t, true, m.isUserExist(context.TODO(), admin, dbu))
+	assertExists(t, true)(m.isUserExist(context.TODO(), admin, dbu))
 }
 
 func TestMysqlQueryAsUser(t *testing.T) {
@@ -315,7 +315,7 @@ func TestMysqlDeleteUser(t *testing.T) {
 
 	err = m.deleteUser(context.TODO(), admin, dbu)
 	assert.NoError(t, err)
-	assert.Equal(t, false, m.isUserExist(context.TODO(), admin, dbu))
+	assertExists(t, false)(m.isUserExist(context.TODO(), admin, dbu))
 }
 
 func TestMysqlDeleteDatabase(t *testing.T) {
@@ -368,4 +368,12 @@ func TestMysqlParseAdminCredentials(t *testing.T) {
 	assert.NoErrorf(t, err, "expected no error %v", err)
 	assert.Equal(t, "root", cred.Username, "expect same values")
 	assert.Equal(t, string(validData2["mysql-root-password"]), cred.Password, "expect same values")
+}
+
+func TestMysqlGetServerVersion(t *testing.T) {
+	admin := getMysqlAdmin()
+	m, _ := testMysql()
+	got, err := m.GetServerVersion(t.Context(), admin)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, got)
 }

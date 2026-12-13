@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+
+version: "3"
+
+tasks:
+  apply:
+    desc: Apply helmfile with an env
+    requires:
+      vars:
+        - ENV
+    cmd: 'helmfile -e {{.ENV}} sync'
+  destroy:
+    desc: Destroy helmfile with an env
+    requires:
+      vars:
+        - ENV
+    cmd: 'helmfile -e {{.ENV}} destroy'
+  postgres:
+    cmd: helmfile sync -e postgres
+
+
+  postgres_ssl:
+    cmd: helmfile sync -e postgres_ssl
+
+  mariadb:
+    env:
+      MARIADB_INSTALL: "true"
+    cmd: helmfile sync
+
+  dbs:
+    desc: "Install all databases"
+    env:
+      MARIADB_INSTALL: "true"
+      POSTGRES_INSTALL: "true"
+    cmd: helmfile sync
+
+  remove:
+    desc: "Remove all databases"
+    cmd: helmfile sync
