@@ -1,0 +1,401 @@
+bases:
+  - ./environments.gotmpl
+---
+repositories:
+  - name: jetstack
+    url: quay.io/jetstack/charts
+    oci: true
+  - name: prometheus-community
+    url: ghcr.io/prometheus-community/charts
+    oci: true
+  - name: minio-standalone
+    url: https://charts.min.io/
+  - name: cloudpirates
+    url: registry-1.docker.io/cloudpirates
+    oci: true
+  - name: altinity
+    url: https://helm.altinity.com/
+
+releases:
+  {{- if or (eq .Environment.Name "default") .Values.certManager.installed }}
+  - name: cert-manager
+    chart: jetstack/cert-manager
+    namespace: cert-manager
+    installed: {{ .Values.certManager.installed }}
+    version: v1.21.3
+    wait: true
+    createNamespace: true
+    values:
+      - crds:
+          enabled: true
+  {{- end }}
+
+  {{- if or (eq .Environment.Name "default") .Values.certManager.installed }}
+  - name: cluster-issuer
+    chart: ./charts/self-signed-cluster-issuer
+    namespace: cert-manager
+    installed: {{ .Values.certManager.installed }}
+    needs:
+      - cert-manager/cert-manager
+  {{- end }}
+
+  {{- if or (eq .Environment.Name "default") .Values.databases.mariadb.installed }}
+  - name: mariadb-instance
+    namespace: databases
+    chart: cloudpirates/mariadb
+    installed: {{ .Values.databases.mariadb.installed }}
+    {{- if .Values.certManager.installed }}
+    needs:
+      - cert-manager/cert-manager
+    {{- end }}
+    wait: true
+    version: 0.17.3
+    values:
+      - image:
+          tag: {{ .Values.databases.mariadb.imageTag | quote }}
+      - auth:
+          rootPassword: {{ .Values.databases.mariadb.rootPassword }}
+      - service:
+          type: NodePort
+          nodePort: {{ .Values.databases.mariadb.nodePort | quote }}
+      {{- if .Values.databases.mariadb.ssl.enabled }}
+      - extraObjects:
+        - |-
+            apiVersion: cert-manager.io/v1
+            kind: Certificate
+            metadata:
+              name: mariadb-secure
+            spec:
+              issuerRef:
+                group: cert-manager.io
+                kind: ClusterIssuer
+                name: self-signed-cluster-issuer
+              secretName: mariadb-cert
+              dnsNames:
+                - localhost
+                - mariadb-instance.databases.svc.cluster.local
+                - mariadb-instance.databases.svc
+        - |-
+            apiVersion: cert-manager.io/v1
+            kind: Certificate
+            metadata:
+              name: mariadb-client
+            spec:
+              issuerRef:
+                group: cert-manager.io
+                kind: ClusterIssuer
+                name: self-signed-cluster-issuer
+              secretName: mariadb-client-cert
+              commonName: testcert
+              dnsNames:
+                - localhost
+                - mariadb-instance.databases.svc.cluster.local
+                - mariadb-instance.databases.svc
+      # The chart names the volume after the secret and mounts it with
+      # defaultMode 0440; fsGroup 999 makes it readable for mysql
+      - extraSecrets:
+          - name: mariadb-cert
+            mountPath: /etc/mysql/certs
+      - config:
+          customConfiguration: |-
+            [mariadb]
+            ssl_cert = /etc/mysql/certs/tls.crt
+            ssl_key = /etc/mysql/certs/tls.key
+            ssl_ca = /etc/mysql/certs/ca.crt
+      {{- end }}
+    strategicMergePatches:
+      - apiVersion: apps/v1
+        kind: StatefulSet
+        metadata:
+          name: mariadb-instance
+          namespace: databases
+        spec:
+          persistentVolumeClaimRetentionPolicy:
+            whenDeleted: Delete
+            whenScaled: Retain
+  {{- end }}
+
+  {{- if or (eq .Environment.Name "default") .Values.databases.postgres.installed }}
+  - name: postgres-instance
+    namespace: databases
+    chart: cloudpirates/postgres
+    version: 0.23.0
+    wait: true
+    {{- if .Values.certManager.installed }}
+    needs:
+      - cert-manager/cert-manager
+    {{- end }}
+    installed: {{ .Values.databases.postgres.installed }}
+    values:
+      - image:
+          tag: {{ .Values.databases.postgres.imageTag | quote }}
+      - auth:
+          username: {{ .Values.databases.postgres.username }}
+          password: {{ .Values.databases.postgres.password }}
+      - service:
+          type: NodePort
+          nodePort: {{ .Values.databases.postgres.nodePort }}
+      - persistentVolumeClaimRetentionPolicy:
+          enabled: true
+          whenDeleted: Delete
+      {{- if .Values.databases.postgres.az }}
+      - auth:
+          username: az_admin
+          password: test1234
+      - extraEnvVars:
+          - name: DB_USERNAME
+            value: {{ .Values.databases.postgres.username }}
+          - name: DB_PASSWORD
+            value: {{ .Values.databases.postgres.password }}
+      {{- $fileContent := readFile "../test/scripts/az_flexible_postgres_init.sh" }}
+      - initdb:
+          scripts:
+            az_init.sh: |-
+              {{ $fileContent | nindent 14 }}
+      {{- end }}
+      {{- if .Values.databases.postgres.aws }}
+      - auth:
+          username: aws_superuser
+          password: test1234
+      - extraEnvVars:
+          - name: DB_USERNAME
+            value: {{ .Values.databases.postgres.username }}
+          - name: DB_PASSWORD
+            value: {{ .Values.databases.postgres.password }}
+      {{ $fileContent := readFile "../test/scripts/aws_rds_postgres_init.sh" }}
+      - initdb:
+          scripts:
+            aws_init.sh: |
+              {{ $fileContent | nindent 14 }}
+      {{- end }}
+      {{- if .Values.databases.postgres.ssl.enabled }}
+      - extraObjects:
+        - |-
+            apiVersion: cert-manager.io/v1
+            kind: Certificate
+            metadata:
+              name: postgres-secure
+            spec:
+              issuerRef:
+                group: cert-manager.io
+                kind: ClusterIssuer
+                name: self-signed-cluster-issuer
+              secretName: postgres-cert
+              dnsNames:
+                - localhost
+                - postgres-instance.databases.svc.cluster.local
+                - postgres-instance.databases.svc
+        - |-
+            apiVersion: cert-manager.io/v1
+            kind: Certificate
+            metadata:
+              name: postgres-client
+            spec:
+              issuerRef:
+                group: cert-manager.io
+                kind: ClusterIssuer
+                name: self-signed-cluster-issuer
+              secretName: postgres-client-cert
+              commonName: testcert
+              dnsNames:
+                - localhost
+                - postgres-instance.databases.svc.cluster.local
+                - postgres-instance.databases.svc
+      - extraVolumes:
+        - name: certs
+          secret:
+            secretName: postgres-cert
+            defaultMode: 384
+        extraVolumeMounts:
+          - mountPath: /pg/certs
+            name: certs
+      - args:
+        - postgres
+        - --config_file=/etc/postgresql/postgresql.conf
+        - -c
+        - ssl=on
+        - -c
+        - ssl_cert_file=/pg/certs/tls.crt
+        - -c
+        - ssl_key_file=/pg/certs/tls.key
+        - -c
+        - ssl_ca_file=/pg/certs/ca.crt
+      {{- if .Values.databases.postgres.ssl.clientCertificateAuth }}
+      - config:
+          pgHbaConfig: |-
+            # TYPE  DATABASE        USER            ADDRESS                 METHOD
+            # "local" is for Unix domain socket connections only
+            local   all             all                                     trust
+            # IPv4 local connections:
+            host    all             all             127.0.0.1/32            trust
+            # IPv6 local connections:
+            host    all             all             ::1/128                 trust
+            hostssl all             all             ::/0                    cert
+            hostssl all             all             0.0.0.0/0               cert
+            # Allow connections from any host with password authentication
+            host    all             all             all                     md5
+      {{- end }}
+      {{- end }}
+  {{- end }}
+
+  # Altinity ClickHouse operator — reconciles the ClickHouseInstallation /
+  # ClickHouseKeeperInstallation resources of the clickhouse-cluster test chart.
+  {{- if or (eq .Environment.Name "default") .Values.databases.clickhouseOperator.installed }}
+  - name: clickhouse-operator
+    namespace: kube-system
+    chart: altinity/altinity-clickhouse-operator
+    version: 0.27.0
+    installed: {{ .Values.databases.clickhouseOperator.installed }}
+  {{- end }}
+
+  {{- if or (eq .Environment.Name "default") .Values.databases.clickhouseCluster.installed }}
+  - name: clickhouse-cluster
+    namespace: databases
+    chart: ./charts/clickhouse-cluster
+    installed: {{ .Values.databases.clickhouseCluster.installed }}
+    createNamespace: true
+    needs:
+      - kube-system/clickhouse-operator
+    values:
+      # Only the ClickHouse server version varies across the test matrix.
+      # ClickHouse Keeper stays at the chart-default modern version — a newer
+      # Keeper serves older ClickHouse servers, and old Keeper builds reject
+      # coordination settings emitted by the current Altinity operator.
+      - image:
+          tag: {{ .Values.databases.clickhouseCluster.imageTag | quote }}
+      - auth:
+          password: {{ .Values.databases.clickhouseCluster.password }}
+  {{- end }}
+
+  {{- if or (eq .Environment.Name "default") .Values.databases.clickhouse.installed }}
+  - name: clickhouse-instance
+    namespace: databases
+    {{- if .Values.databases.clickhouse.operatorManaged }}
+    chart: ./charts/clickhouse-altinity
+    needs:
+      - kube-system/clickhouse-operator
+    {{- else }}
+    chart: ./charts/clickhouse
+    {{- end }}
+    wait: true
+    installed: {{ .Values.databases.clickhouse.installed }}
+    createNamespace: true
+    values:
+      - image:
+          tag: {{ .Values.databases.clickhouse.imageTag | quote }}
+      - auth:
+          username: {{ .Values.databases.clickhouse.username }}
+          password: {{ .Values.databases.clickhouse.password }}
+      - cluster:
+          name: {{ .Values.databases.clickhouse.cluster }}
+      - service:
+          type: NodePort
+          nodePort: {{ .Values.databases.clickhouse.nativeNodePort }}
+          nativeNodePort: {{ .Values.databases.clickhouse.nativeNodePort }}
+          httpNodePort: {{ .Values.databases.clickhouse.httpNodePort }}
+  {{- end }}
+
+  {{- if or (eq .Environment.Name "default") .Values.monitoring.installed }}
+  - name: prometheus-stack
+    namespace: monitoring
+    version: 83.6.0
+    installed: {{ .Values.monitoring.installed }}
+    createNamespace: true
+    disableValidation: true
+    disableOpenAPIValidation: true
+    chart: prometheus-community/kube-prometheus-stack
+    needs:
+      - cert-manager/cert-manager
+    values:
+      - grafana:
+          enabled: {{ .Values.monitoring.grafana.installed }}
+          adminUser: {{ .Values.monitoring.grafana.user}}
+          adminPassword: {{ .Values.monitoring.grafana.password }}
+          service:
+            type: NodePort
+            nodePort: {{ .Values.monitoring.grafana.nodePort }}
+      - kubeStateMetrics:
+          enabled: false
+      - alertmanager:
+          enabled: false
+      - nodeExporter:
+          enabled: false
+      - prometheus:
+          prometheusSpec:
+            enableAdminAPI: true
+            podMonitorSelector: {}
+            podMonitorSelectorNilUsesHelmValues: false
+            ruleSelector: {}
+            ruleSelectorNilUsesHelmValues: false
+            serviceMonitorSelector: {}
+            serviceMonitorSelectorNilUsesHelmValues: false
+  {{- end }}
+
+  {{- if or (eq .Environment.Name "default") .Values.minio.installed }}
+  - name: minio
+    namespace: minio
+    chart: minio-standalone/minio
+    version: 5.4.0
+    createNamespace: true
+    installed: {{ .Values.minio.installed }}
+    values:
+      - rootUser: {{ .Values.minio.username }}
+        rootPassword: {{ .Values.minio.password }}
+        replicas: 1
+        mode: standalone
+        resources:
+          requests:
+            memory: 512Mi
+        environment:
+          MINIO_SERVER_URL: "http://minio.minio.svc.cluster.local:9000"
+        tls:
+          enabled: false
+        persistence:
+          enabled: true
+          accessMode: ReadWriteOnce
+          size: 1Gi
+        service:
+          type: ClusterIP
+          port: '9000'
+        consoleService:
+          type: NodePort
+          port: '9001'
+          nodePort: {{ .Values.minio.nodePort }}
+        buckets:
+          - name: backups
+            policy: download
+            purge: false
+        policies:
+          - name: backups
+            statements:
+              - resources:
+                  - 'arn:aws:s3:::backups'
+                  - 'arn:aws:s3:::backups/*'
+                actions:
+                  - 's3:*'
+        users:
+          - accessKey: backups
+            secretKey: qwertyu9
+            policy: backups
+  {{- end }}
+
+  {{- if or (eq .Environment.Name "default") .Values.e2e }}
+  - name: test-data
+    namespace: default
+    chart: ./charts/test-data/
+    installed: {{ .Values.e2e }}
+    values:
+      - engines:
+        {{- if .Values.databases.postgres.installed }}
+          - name: postgres
+            sslConfig:
+              enabled: {{ .Values.databases.postgres.ssl.enabled }}
+              skipVerify: {{ .Values.databases.postgres.ssl.skipVerify }}
+        {{- end }}
+        {{- if .Values.databases.mariadb.installed }}
+          - name: mysql
+            sslConfig:
+              enabled: {{ .Values.databases.mariadb.ssl.enabled }}
+              skipVerify: {{ .Values.databases.mariadb.ssl.skipVerify }}
+        {{- end }}
+  {{- end }}

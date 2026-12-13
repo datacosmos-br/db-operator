@@ -49,19 +49,63 @@ tasks:
     desc: Run clickhouse tests
     env:
       CLICKHOUSE_PASSWORD: qwertyu9
-      CLICKHOUSE_USER: admin
+      CLICKHOUSE_USER: '{{.CLICKHOUSE_USER | default "admin"}}'
       CLICKHOUSE_HOST: localhost
       CLICKHOUSE_PORT: 30900
-      CLICKHOUSE_CLUSTER: test_cluster
+      CLICKHOUSE_CLUSTER: '{{.CLICKHOUSE_CLUSTER | default "test_cluster"}}'
     cmd: go test -count=1 -tags tests -run "TestClickhouse" -skip "TestClickhouseCluster" ./...
+
+  clickhouse-altinity-wait:
+    desc: Wait for the Altinity-managed single-node ClickHouse to be ready
+    # helm --wait only confirms the CR was applied; the operator creates the
+    # pods asynchronously, so the test environment must wait for them here.
+    cmd: |
+      deadline=$(( $(date +%s) + 600 ))
+      while :; do
+        remaining=$(( deadline - $(date +%s) ))
+        if [ "$remaining" -le 0 ]; then
+          echo "Timed out waiting for clickhouse pods" >&2
+          exit 1
+        fi
+        pods=$(kubectl get pods -l clickhouse.altinity.com/chi=clickhouse -n databases -o name --request-timeout="${remaining}s") || exit $?
+        if [ -n "$pods" ]; then
+          remaining=$(( deadline - $(date +%s) ))
+          [ "$remaining" -gt 0 ] || continue
+          kubectl wait --for=condition=Ready pod -l clickhouse.altinity.com/chi=clickhouse -n databases --timeout="${remaining}s" --request-timeout="${remaining}s" || exit $?
+          break
+        fi
+        sleep 5
+      done
+
+  clickhouse-altinity:
+    desc: Run single-node tests against the Altinity-managed ClickHouse
+    cmds:
+      - task: clickhouse
+        vars:
+          CLICKHOUSE_USER: '{{.CLICKHOUSE_USER | default "dbo_admin"}}'
+          CLICKHOUSE_CLUSTER: '{{.CLICKHOUSE_CLUSTER | default "single"}}'
 
   clickhouse-cluster-wait:
     desc: Wait for the Altinity-managed ClickHouse cluster to be ready
     # helm --wait only confirms the CR was applied; the operator creates the
     # pods asynchronously, so the test environment must wait for them here.
     cmd: |
-      until [ "$(kubectl get pods -l clickhouse.altinity.com/chi=clickhouse-cluster -n databases --no-headers 2>/dev/null | grep -c .)" -ge 2 ]; do sleep 5; done
-      kubectl wait --for=condition=Ready pod -l clickhouse.altinity.com/chi=clickhouse-cluster -n databases --timeout=600s
+      deadline=$(( $(date +%s) + 600 ))
+      while :; do
+        remaining=$(( deadline - $(date +%s) ))
+        if [ "$remaining" -le 0 ]; then
+          echo "Timed out waiting for clickhouse-cluster pods" >&2
+          exit 1
+        fi
+        pods=$(kubectl get pods -l clickhouse.altinity.com/chi=clickhouse-cluster -n databases -o name --request-timeout="${remaining}s") || exit $?
+        if [ "$(printf '%s\n' "$pods" | grep -c .)" -ge 2 ]; then
+          remaining=$(( deadline - $(date +%s) ))
+          [ "$remaining" -gt 0 ] || continue
+          kubectl wait --for=condition=Ready pod -l clickhouse.altinity.com/chi=clickhouse-cluster -n databases --timeout="${remaining}s" --request-timeout="${remaining}s" || exit $?
+          break
+        fi
+        sleep 5
+      done
 
   clickhouse-cluster:
     desc: Run clickhouse multi-node cluster tests
@@ -86,6 +130,11 @@ tasks:
       POSTGRES_USER: db-operator
       POSTGRES_HOST: localhost
       POSTGRES_PORT: 30432
+      CLICKHOUSE_PASSWORD: qwertyu9
+      CLICKHOUSE_USER: admin
+      CLICKHOUSE_HOST: localhost
+      CLICKHOUSE_PORT: 30900
+      CLICKHOUSE_CLUSTER: test_cluster
     cmd: go test -count=1 -tags tests -run "TestControllers" ./...
 
   kubernetes:

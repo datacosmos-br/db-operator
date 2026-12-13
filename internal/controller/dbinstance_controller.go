@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
@@ -143,7 +144,14 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	dbin.Status.Engine = *dbin.Spec.Engine
 	dbin.Status.ServerStatus = &kindav1.DbInstanceServerStatus{}
-	dbin.Status.MainEndpoint = &kindav1.DbInstanceServerData{}
+	dbin.Status.MainEndpoint = &kindav1.DbInstanceServerData{
+		Host: genericDB.Host,
+		Port: genericDB.Port,
+		SSLConnection: kindav1.DbInstanceSSLConnection{
+			Enabled:    genericDB.SSLEnabled,
+			SkipVerify: genericDB.SkipCAVerify,
+		},
+	}
 	dbin.Status.ReadOnlyEndpoint = &kindav1.DbInstanceServerData{}
 
 	db, err := dbinstance.MakeInterface(genericDB)
@@ -242,9 +250,6 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	dbin.Status.ServerStatus.ManagedDatabasesCount = managedDBCount
 
-	dbin.Status.MainEndpoint.Host = genericDB.Host
-	dbin.Status.MainEndpoint.Port = genericDB.Port
-
 	if err := r.labelReferencedResources(ctx, dbin); err != nil {
 		log.Error(err, "Failed to label referenced resources")
 		return ctrl.Result{}, err
@@ -329,7 +334,10 @@ func (r *DbInstanceReconciler) labelReferencedResources(ctx context.Context, dbi
 		if err := commonhelper.EnsureLabel(ctx, r.Client, obj, consts.DBINSTANCE_NAME_LABEL_KEY, dbin.Name); err != nil {
 			return err
 		}
-		objEntry := helpers.ObjectMetadataFormat(obj)
+		objEntry, err := helpers.ObjectMetadataFormat(r.Scheme(), obj)
+		if err != nil {
+			return err
+		}
 
 		if !slices.Contains(currentlyWatchedResources, objEntry) {
 			currentlyWatchedResources = append(currentlyWatchedResources, objEntry)
@@ -343,8 +351,16 @@ func (r *DbInstanceReconciler) labelReferencedResources(ctx context.Context, dbi
 
 	var staleReferences []string
 	for _, e := range dbin.Status.WatchedResources {
-		if _, ok := currentReferences[e]; !ok {
-			staleReferences = append(staleReferences, e)
+		entries := []string{e}
+		parts := strings.Split(e, "/")
+		if len(parts) == 3 && parts[0] == "" && parts[1] != "" && parts[2] != "" {
+			// Typed clients previously persisted entries without a TypeMeta kind.
+			entries = []string{"Secret" + e, "ConfigMap" + e}
+		}
+		for _, entry := range entries {
+			if _, ok := currentReferences[entry]; !ok {
+				staleReferences = append(staleReferences, entry)
+			}
 		}
 	}
 
